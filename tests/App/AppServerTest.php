@@ -10,6 +10,7 @@ use Illuminate\Http\Client\Response;
 use Illuminate\Http\Client\StrayRequestException;
 use Illuminate\Http\Middleware\ValidatePostSize;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response as HttpResponse;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Auth;
@@ -23,11 +24,14 @@ use Inertia\ResponseFactory;
 use Livewire\LivewireManager;
 use Pest\TestSuite;
 use PHPUnit\Framework\Assert;
+use PHPUnit\Framework\ExpectationFailedException;
 use SorgeIt\HttpServer\Server;
+use SorgeIt\PestPluginBrowserCdp\Api\AwaitableWebpage;
 use SorgeIt\PestPluginBrowserCdp\Drivers\FormBody;
 use SorgeIt\PestPluginBrowserCdp\Drivers\LaravelHttpServer;
 use SorgeIt\PestPluginBrowserCdp\Limits;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
+use SorgeIt\PestPluginBrowserCdp\Playwright\Tracing;
 use SorgeIt\PestPluginBrowserCdp\Plugin;
 use SorgeIt\PestPluginBrowserCdp\ServerManager;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
@@ -35,46 +39,6 @@ use Symfony\Component\HttpFoundation\Request as SymfonyRequest;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Symfony\Component\Process\Process;
 use Tighten\Ziggy\BladeRouteGenerator;
-
-/**
- * The answers of the running server to a GET of each target, sent past the browser, one after
- * the other on one connection.
- */
-function askServer(string ...$targets): string
-{
-    $server = ServerManager::instance()->served();
-    assert($server instanceof Server);
-
-    return askServerAs($server->address(), ...$targets);
-}
-
-/**
- * The raw answer of the app server to a GET of each target on one connection, with this `Host`.
- */
-function askServerAs(string $host, string ...$targets): string
-{
-    $server = ServerManager::instance()->served();
-    assert($server instanceof Server);
-    $client = stream_socket_client('tcp://'.$server->address());
-    assert(is_resource($client));
-    $last = array_key_last($targets);
-
-    foreach ($targets as $i => $target) {
-        fwrite($client, 'GET '.$target." HTTP/1.1\r\nHost: ".$host."\r\n".($i === $last ? "Connection: close\r\n" : '')."\r\n");
-    }
-
-    stream_set_blocking($client, false);
-    $answer = '';
-
-    for ($i = 0; $i < 200 && ! feof($client); $i++) {
-        $server->tick(0.01);
-        $answer .= (string) fread($client, 1 << 16);
-    }
-
-    fclose($client);
-
-    return $answer;
-}
 
 /**
  * The body of an answer of the HTTP client of Laravel, which gives a promise only in a pool.
@@ -577,7 +541,7 @@ it('answers a form post over the limit with 413, and keeps it from the memory of
     Route::post('/form', static fn (): string => 'reached the app');
     // Chrome on Linux takes seconds to fill and send a form of this size.
     Playwright::setTimeout(15_000);
-    // The page opens at its first call; the start of the browser and the server is no part of the post.
+    // The page opens at its first call; the start of the browser and the server is not part of the post.
     $page = visit('/form');
     $page->url();
 
@@ -628,14 +592,21 @@ it('refuses a request body limit below 0 and a message limit below 1 MB, names t
 ]);
 
 it('clears what Livewire, Inertia and Ziggy keep from one request for the next, as pest-plugin-browser does', function (): void {
-    // None of the three is installed: each class as small as the clear needs it.
-    if (! class_exists(LivewireManager::class, false)) {
-        eval('namespace Livewire; final class LivewireManager { public int $flushes = 0; public function flushState(): void { $this->flushes++; } }');
+    // Inertia and Ziggy are not installed: each class as small as the clear needs it.
+    if (! class_exists(ResponseFactory::class, false)) {
         eval('namespace Inertia; final class ResponseFactory { public int $flushes = 0; public function flushShared(): void { $this->flushes++; } }');
         eval('namespace Tighten\Ziggy; final class BladeRouteGenerator { public static bool $generated = false; }');
     }
 
-    $livewire = new LivewireManager;
+    $livewire = new class extends LivewireManager
+    {
+        public int $flushes = 0;
+
+        public function flushState(): void
+        {
+            $this->flushes++;
+        }
+    };
     $inertia = new ResponseFactory;
     app()->instance(LivewireManager::class, $livewire);
     app()->instance(ResponseFactory::class, $inertia);
@@ -710,6 +681,27 @@ it('closes the browser and stops the server of the app at the end of the run', f
         ->and(ServerManager::instance()->served())->toBeNull();
 });
 
+it('closes the browser and stops the server of the app at the end of the run, also when a trace fails to stop', function (): void {
+    Route::get('/page', static fn (): string => '<!DOCTYPE html><title>page</title>');
+
+    expect(visit('/page')->script('document.title'))->toBe('page');
+
+    Tracing::start('failing', [], static function (): void {
+        throw new RuntimeException('The network did not turn off.');
+    });
+    $thrown = '';
+
+    try {
+        (new Plugin)->terminate();
+    } catch (RuntimeException $runtimeException) {
+        $thrown = $runtimeException->getMessage();
+    }
+
+    expect($thrown)->toBe('The network did not turn off.')
+        ->and(browsers())->toBe([])
+        ->and(ServerManager::instance()->served())->toBeNull();
+});
+
 it('gives the app nothing of a test case without the method, or when no test runs', function (): void {
     $fromTest = static fn (string $method): array => (fn (): array => $this->fromTest($method))->call(new LaravelHttpServer);
     $suite = TestSuite::getInstance();
@@ -748,7 +740,7 @@ it('sends a large body in pieces, also a range, a stream and a file deleted afte
     }, 'large.txt'));
     Route::get('/deleted', static fn (): mixed => response()->download($file, null, $type)->deleteFileAfterSend());
     Route::get('/page', static fn (): string => '<!DOCTYPE html><title>page</title>');
-    // The page opens at its first call; the start of the browser and the server is no part of the body.
+    // The page opens at its first call; the start of the browser and the server is not part of the body.
     $page = visit('/page');
     $page->url();
 
@@ -937,6 +929,14 @@ it('throws an error of the app once, and a new document drops the one of the doc
             ->and(fn (): mixed => $page->assertSee('Hello'))->toThrow(RuntimeException::class, 'Thrown by /fail.')
             ->and($page->navigate('/page')->assertSee('Hello')->url())->toEndWith('/page');
     }],
+    'thrown, then navigate() in a frame, which keeps the document of the tab' => [false, static function (): void {
+        Route::get('/framed', static fn (): string => '<!DOCTYPE html><title>framed</title><iframe id="inner" src="/page"></iframe>');
+        $page = visit('/framed')->assertTitle('framed');
+
+        expect(askServer('/fail'))->toStartWith('HTTP/1.1 500')
+            ->and(fn (): mixed => $page->withinFrame('#inner', static fn (AwaitableWebpage $frame): mixed => $frame->navigate('/page')))->toThrow(RuntimeException::class, 'Thrown by /fail.')
+            ->and($page->assertTitle('framed')->url())->toEndWith('/framed');
+    }],
     'not thrown, then the next visit()' => [true, static function (): void {
         expect(visit('/fail')->url())->toEndWith('/fail')
             ->and(failure(static fn (): mixed => visit('/page')->assertSee('Missing')))->not->toContain('Thrown by /fail.');
@@ -952,6 +952,50 @@ it('throws an error of the app once, and a new document drops the one of the doc
 
         expect(askServer('/fail'))->toStartWith('HTTP/1.1 500')
             ->and(failure(static fn (): mixed => $page->refresh()->assertSee('Missing')))->not->toContain('Thrown by /fail.');
+    }],
+    'not thrown, then back()' => [true, static function (): void {
+        $page = visit('/page')->navigate('/page?next')->assertSee('Hello');
+
+        expect(askServer('/fail'))->toStartWith('HTTP/1.1 500')
+            ->and(failure(static fn (): mixed => $page->back()->assertSee('Missing')))->toStartWith('Expected to see text [Missing]')->not->toContain('Thrown by /fail.')
+            ->and($page->url())->toEndWith('/page');
+    }],
+    'not thrown, then forward()' => [true, static function (): void {
+        $page = visit('/page')->navigate('/page?next')->back()->assertSee('Hello');
+
+        expect(askServer('/fail'))->toStartWith('HTTP/1.1 500')
+            ->and(failure(static fn (): mixed => $page->forward()->assertSee('Missing')))->toStartWith('Expected to see text [Missing]')->not->toContain('Thrown by /fail.')
+            ->and($page->url())->toContain('/page?next');
+    }],
+    'thrown, and a back() to another document that runs out of time names the timeout' => [false, static function (): void {
+        // The app answers the page slowly from its second request on, and the browser keeps no copy.
+        $requests = 0;
+        Route::get('/slow', static function () use (&$requests): HttpResponse {
+            if ($requests++ > 0) {
+                usleep(1_500_000);
+            }
+
+            return response('<!DOCTYPE html><title>slow</title><p>Slow</p>')->header('Cache-Control', 'no-store');
+        });
+        $page = visit('/slow')->navigate('/page')->assertSee('Hello');
+
+        expect(askServer('/fail'))->toStartWith('HTTP/1.1 500')
+            ->and(fn (): mixed => $page->back())->toThrow(ExpectationFailedException::class, 'The event `load` after back() did not happen within 1000 ms on ');
+    }],
+    'not thrown, and forward() at the end of the history keeps it' => [true, static function (): void {
+        $page = visit('/page')->assertSee('Hello');
+
+        expect(askServer('/fail'))->toStartWith('HTTP/1.1 500')
+            ->and(failure(static fn (): mixed => $page->forward()->assertSee('Missing')))->toContain('Thrown by /fail.');
+    }],
+    'not thrown, and back() to a fragment keeps it' => [true, static function (): void {
+        // The URL of `navigate()` keeps no fragment, as in the original: the page sets it.
+        $page = visit('/page')->assertSee('Hello');
+        $page->script("location.hash = 'part'");
+
+        expect(askServer('/fail'))->toStartWith('HTTP/1.1 500')
+            ->and(failure(static fn (): mixed => $page->back()->assertSee('Missing')))->toContain('Thrown by /fail.')
+            ->and($page->url())->toEndWith('/page');
     }],
     'not thrown, and navigate() keeps the error of its own document' => [true, static function (): void {
         $page = visit('/page')->assertSee('Hello');
@@ -987,7 +1031,7 @@ it('sends a file of public/ with its Content-Length, also a script that it rewri
 });
 
 it('sends a streamed body byte for byte (A5)', function (): void {
-    // White space at an end and bytes that are no UTF-8, which a trim of the body changes.
+    // White space at an end and bytes that are not valid UTF-8, which a trim of the body changes.
     $bytes = "\n \xff\xd8 streamed \xff\n ";
     Route::get('/stream', static fn (): mixed => response()->streamDownload(static function () use ($bytes): void {
         echo $bytes;
@@ -1029,5 +1073,5 @@ it('sends a 204 and a 304 without a body, so the next answer on the connection s
 });
 
 it('names each rule of the app server in the README with its peer, its source and one test that carries its id', function (): void {
-    expectRules('The app server', 'A', [3, 4]);
+    expectRules('App server', 'A', [3, 4]);
 });

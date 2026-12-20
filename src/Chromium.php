@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace SorgeIt\PestPluginBrowserCdp;
 
 use InvalidArgumentException;
+use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
 use SorgeIt\PestPluginBrowserCdp\Profiles\Flag;
 use SorgeIt\PestPluginBrowserCdp\Profiles\Minimal;
 use SorgeIt\PestPluginBrowserCdp\Profiles\Profile;
+use SorgeIt\PestPluginBrowserCdp\Profiles\Switches;
 
 /**
- * The flags of the browser: a profile, with flags added and removed. Not part of
+ * The browser flags: a profile, with flags added and removed. Not part of
  * `pest()->browser()`, which has no setting that pest-plugin-browser lacks; set them in
  * `tests/Pest.php`. A browser with other flags starts again at the next `visit()`.
  */
@@ -82,16 +84,18 @@ final class Chromium
     }
 
     /**
-     * @internal the flags the browser starts with
+     * @internal the flags the browser starts with: with `headed()`, without the flags of the
+     * profile that only a browser without a window gets
      *
      * @return list<string>
      */
     public static function arguments(): array
     {
         $arguments = [];
+        $windowless = Playwright::isHeadless() ? [] : array_flip(Switches::HEADLESS);
 
         foreach (self::profile()->flags() as $flag) {
-            if (! isset(self::$removed[$flag->name()]) && ! isset(self::$removed[$flag->argument]) && ! isset(self::$added[$flag->name()])) {
+            if (! isset($windowless[$flag->name()]) && ! isset(self::$removed[$flag->name()]) && ! isset(self::$removed[$flag->argument]) && ! isset(self::$added[$flag->name()])) {
                 $arguments[] = $flag->argument;
             }
         }

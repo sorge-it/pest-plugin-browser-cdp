@@ -9,6 +9,7 @@ use ReflectionClass;
 use SorgeIt\CdpBrowserInstaller\InstallerException;
 use SorgeIt\PestPluginBrowserCdp\Chromium;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Context;
+use SorgeIt\PestPluginBrowserCdp\Playwright\Page;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
 
 /**
@@ -32,7 +33,9 @@ final class Worker
     public static function newContext(array $options): Context
     {
         $context = Context::create(self::chrome(), $options);
+        // Kept before its first call, so a context whose permissions fail still closes after the test.
         self::$contexts[] = $context;
+        $context->initialize();
 
         return $context;
     }
@@ -53,6 +56,28 @@ final class Worker
         self::$contexts = [];
 
         return $had;
+    }
+
+    /**
+     * Whether the running test opened a page: its context stays until the test ends.
+     */
+    public static function hasContexts(): bool
+    {
+        return self::$contexts !== [];
+    }
+
+    /**
+     * The page that the running test opened last and that is still open, if any.
+     */
+    public static function lastPage(): ?Page
+    {
+        if (! self::$chrome?->isRunning()) {
+            return null;
+        }
+
+        $pages = array_filter(array_map(static fn (Context $context): ?Page => $context->lastPage(), self::$contexts));
+
+        return $pages === [] ? null : $pages[array_key_last($pages)];
     }
 
     public static function close(): void
@@ -77,7 +102,7 @@ final class Worker
         ], $pipes);
 
         if (! is_resource($process)) {
-            throw new InstallerException('The installer of the browser did not start.');
+            throw new InstallerException('The browser installer did not start.');
         }
 
         $output = (string) stream_get_contents($pipes[1]);
@@ -94,9 +119,9 @@ final class Worker
 
         return $status['exitcode'] === 0 && $line !== false ? substr($output, $line + 1) : throw new InstallerException(match (true) {
             trim($output) !== '' => trim($output),
-            $status['signaled'] => sprintf('The installer of the browser ended by signal %d.', $status['termsig']),
-            $status['exitcode'] === 0 => 'The installer of the browser ended without a path.',
-            default => sprintf('The installer of the browser ended with exit code %d.', $status['exitcode']),
+            $status['signaled'] => sprintf('The browser installer ended by signal %d.', $status['termsig']),
+            $status['exitcode'] === 0 => 'The browser installer ended without a path.',
+            default => sprintf('The browser installer ended with exit code %d.', $status['exitcode']),
         });
     }
 

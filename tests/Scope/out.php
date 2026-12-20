@@ -12,7 +12,12 @@ use SorgeIt\PestPluginBrowserCdp\Configuration;
 use SorgeIt\PestPluginBrowserCdp\Contracts\HttpServer;
 use SorgeIt\PestPluginBrowserCdp\Drivers\LaravelHttpServer;
 use SorgeIt\PestPluginBrowserCdp\Drivers\NullableHttpServer;
+use SorgeIt\PestPluginBrowserCdp\Enums\BrowserType;
+use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserNotSupportedException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\NotImplementedException;
+use SorgeIt\PestPluginBrowserCdp\Playwright\BrowserFactory;
+use SorgeIt\PestPluginBrowserCdp\Playwright\ContextOptions;
+use SorgeIt\PestPluginBrowserCdp\Playwright\Locator;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Page;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
 use SorgeIt\PestPluginBrowserCdp\Plugin;
@@ -53,6 +58,24 @@ $refused = static function (string ...$methods): array {
     return $found;
 };
 
+/**
+ * The option of `visit()` of this name with this value, if the checks of a context take it or do
+ * not fail with the message of an option out of scope.
+ *
+ * @return list<string>
+ */
+$refusedOption = static function (string $option, mixed $value): array {
+    try {
+        ContextOptions::context([$option => $value]);
+
+        return [$option.' is taken'];
+    } catch (NotImplementedException $notImplementedException) {
+        return $notImplementedException->getMessage() === 'The option `'.$option.'` of `visit()` is out of scope for pest-plugin-browser-cdp. Scope: '.NotImplementedException::SCOPE
+            ? []
+            : [$option.' fails with: '.$notImplementedException->getMessage()];
+    }
+};
+
 return [
     [
         'row' => 'A second profile in the package',
@@ -76,10 +99,13 @@ return [
                 $original = array_map(static fn (string $method): string => str_replace('static ', '', $method), $methods);
                 $reflection = new ReflectionClass($ours);
 
-                // `pest()->browser()` takes no setting by name: its `__call()` only throws. The other
-                // classes with a `__call()` that returns hand the call to the page.
-                if ($class === 'Configuration' && (string) $reflection->getMethod('__call')->getReturnType() !== 'never') {
-                    $found[] = $class.'::__call()';
+                // The `__call()` of `Configuration` and `Api\Webpage` and the `__callStatic()` of
+                // `Playwright` only throw, as the row says. The other classes with a `__call()`
+                // hand the call to the page.
+                $throwing = ['Configuration' => '__call', 'Api\Webpage' => '__call', 'Playwright\Playwright' => '__callStatic'];
+
+                if (isset($throwing[$class]) && (string) $reflection->getMethod($throwing[$class])->getReturnType() !== 'never') {
+                    $found[] = $class.'::'.$throwing[$class].'()';
                 }
 
                 foreach ($reflection->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
@@ -123,10 +149,20 @@ return [
         )),
     ],
     [
-        // A method of the original's `Page` that is missing here is not built later: nothing
-        // hands an unknown call on.
-        'row' => 'The methods of the object that `AwaitableWebpage::page()` returns',
-        'finds' => static fn (): array => new ReflectionClass(Page::class)->hasMethod('__call') ? ['Playwright\Page::__call()'] : [],
+        // A method of the original's `Page`, `Locator` or `BrowserFactory` that is missing here is
+        // not built later: nothing hands an unknown call on, and the factory starts no browser.
+        'row' => 'The methods of the objects that `AwaitableWebpage::page()` and `Playwright::browser()` return',
+        'finds' => static fn (): array => [
+            ...new ReflectionClass(Page::class)->hasMethod('__call') ? ['Playwright\Page::__call()'] : [],
+            ...new ReflectionClass(Locator::class)->hasMethod('__call') ? ['Playwright\Locator::__call()'] : [],
+            ...array_map(
+                static fn (string $method): string => "Playwright\\BrowserFactory::{$method}()",
+                array_values(array_intersect(['__call', 'launch', 'prelaunch'], array_map(
+                    static fn (ReflectionMethod $method): string => $method->getName(),
+                    new ReflectionClass(BrowserFactory::class)->getMethods(ReflectionMethod::IS_PUBLIC),
+                ))),
+            ),
+        ],
     ],
     [
         'row' => '`Playwright\Client`',
@@ -134,6 +170,28 @@ return [
             ['SorgeIt\PestPluginBrowserCdp\Playwright\Client', 'Pest\Browser\Playwright\Client'],
             class_exists(...),
         )),
+    ],
+    [
+        'row' => '`Execution`, `BrowserAlreadyClosedException`',
+        'finds' => static fn (): array => array_values(array_filter(
+            array_merge(...array_map(
+                static fn (string $name): array => ['SorgeIt\\PestPluginBrowserCdp\\'.$name, 'Pest\\Browser\\'.$name],
+                ['Execution', 'Exceptions\BrowserAlreadyClosedException', 'Exceptions\PlaywrightNotInstalledException', 'Exceptions\PlaywrightOutdatedException', 'Exceptions\PortNotFoundException', 'Exceptions\ServerNotFoundException'],
+            )),
+            class_exists(...),
+        )),
+    ],
+    [
+        'row' => 'The option `clientCertificates` of `visit()`',
+        'finds' => static fn (): array => $refusedOption('clientCertificates', [['origin' => 'https://example.test', 'cert' => 'Y2VydA==', 'key' => 'a2V5']]),
+    ],
+    [
+        'row' => 'The option `recordVideo` of `visit()`',
+        'finds' => static fn (): array => $refusedOption('recordVideo', ['dir' => '/videos']),
+    ],
+    [
+        'row' => 'The engine `aria-template=`',
+        'none' => 'The engine would live in the JavaScript of the locator; EngineTest checks in a page that a selector with it throws.',
     ],
     [
         'row' => 'A pin file other than `.chrome-version`',
@@ -186,19 +244,25 @@ return [
             $found = $refused('inFirefox', 'inSafari');
             $calls = [
                 '--browser firefox' => static fn (): array => new Plugin()->handleArguments(['vendor/bin/pest', '--browser', 'firefox']),
-                'Playwright::setDefaultBrowserType(firefox)' => static fn (): mixed => Playwright::setDefaultBrowserType('firefox'),
+                '--browser safari' => static fn (): array => new Plugin()->handleArguments(['vendor/bin/pest', '--browser', 'safari']),
+                'Playwright::setDefaultBrowserType(FIREFOX)' => static function (): void {
+                    Playwright::setDefaultBrowserType(BrowserType::FIREFOX);
+                },
+                'Playwright::browser(SAFARI)' => static fn (): BrowserFactory => Playwright::browser(BrowserType::SAFARI),
             ];
 
             foreach ($calls as $name => $call) {
                 try {
                     $call();
                     $found[] = $name.' runs';
-                } catch (NotImplementedException) {
-                    // Not built, or refused for a browser other than Chrome.
+                } catch (BrowserNotSupportedException $browserNotSupportedException) {
+                    if ($browserNotSupportedException->getMessage() !== 'The specified browser type is not supported. Supported types are: chrome') {
+                        $found[] = $name.' fails with: '.$browserNotSupportedException->getMessage();
+                    }
                 }
             }
 
-            return $found;
+            return [...$found, ...(Playwright::defaultBrowserType() === BrowserType::CHROME ? [] : ['the default browser type '.Playwright::defaultBrowserType()->value])];
         },
     ],
     [
@@ -222,8 +286,8 @@ return [
                 static fn (string $key): bool => array_key_exists('pestphp/pest-plugin-browser', (array) ($composer[$key] ?? [])),
             ));
 
-            // The demo runs the original by hand, beside the suite; no file of the tests may run it
-            // or fetch the original. This file names both for this check.
+            // The demo runs the original beside the suite, by hand and in CI; no file of the tests
+            // may run it or fetch the original. This file names both for this check.
             foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(dirname(__DIR__), FilesystemIterator::SKIP_DOTS)) as $entry) {
                 assert($entry instanceof SplFileInfo);
                 $file = $entry->getPathname();

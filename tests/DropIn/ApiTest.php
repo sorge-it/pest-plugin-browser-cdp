@@ -3,10 +3,6 @@
 declare(strict_types=1);
 
 use Composer\Semver\Semver;
-use SorgeIt\PestPluginBrowserCdp\Api\ArrayablePendingAwaitablePage;
-use SorgeIt\PestPluginBrowserCdp\Api\From;
-use SorgeIt\PestPluginBrowserCdp\Api\Livewire;
-use SorgeIt\PestPluginBrowserCdp\Api\TestableLivewire;
 use SorgeIt\PestPluginBrowserCdp\Api\Webpage;
 use SorgeIt\PestPluginBrowserCdp\Configuration;
 use SorgeIt\PestPluginBrowserCdp\Drivers\NullableHttpServer;
@@ -40,33 +36,9 @@ function built(string $class): array
     return array_values(array_intersect(PestPluginBrowser::METHODS[$class], $names));
 }
 
-/**
- * @return list<string>
- */
-function notBuilt(string $class): array
-{
-    return array_values(array_diff(PestPluginBrowser::METHODS[$class], built($class), PestPluginBrowser::OUT_OF_SCOPE[$class] ?? []));
-}
-
-it('throws for each method of a page that is not built, and names it', function (): void {
-    $page = visit(site().'/index.html');
-    $page->url();
-
-    foreach (notBuilt('Api\Webpage') as $method) {
-        expect(fn (): mixed => $page->{$method}())
-            ->toThrow(NotImplementedException::class, 'Webpage::'.$method.'() of pest-plugin-browser is not built');
-    }
-});
-
-it('names the table of the README in the message of a method that is not built, the section What it does not do yet for an argument or an option, and the section Scope for one out of scope', function (): void {
-    $anchors = headingAnchors((string) file_get_contents(__DIR__.'/../../README.md'));
-
-    expect(NotImplementedException::method('Webpage', 'drag')->getMessage())->toEndWith(NotImplementedException::TABLE)
-        ->and(NotImplementedException::usage('The key `@`')->getMessage())->toBe('The key `@` is not built in pest-plugin-browser-cdp yet. What it does not do yet: '.NotImplementedException::OPTIONS)
-        ->and(NotImplementedException::option('ignoreHTTPSErrors', 'visit()')->getMessage())->toEndWith(NotImplementedException::OPTIONS)
-        ->and(NotImplementedException::method('Configuration', 'httpServer')->getMessage())->toEndWith(NotImplementedException::SCOPE)
-        ->and(NotImplementedException::commandOption('--headed')->getMessage())->toEndWith(NotImplementedException::OPTIONS)
-        ->and($anchors)->toContain(parse_url(NotImplementedException::TABLE, PHP_URL_FRAGMENT), parse_url(NotImplementedException::SCOPE, PHP_URL_FRAGMENT), parse_url(NotImplementedException::OPTIONS, PHP_URL_FRAGMENT));
+it('names the section Scope of the README in the message of a usage out of scope', function (): void {
+    expect(NotImplementedException::outOfScope('`foo()`')->getMessage())->toBe('`foo()` is out of scope for pest-plugin-browser-cdp. Scope: '.NotImplementedException::SCOPE)
+        ->and(headingAnchors((string) file_get_contents(__DIR__.'/../../README.md')))->toContain(parse_url(NotImplementedException::SCOPE, PHP_URL_FRAGMENT));
 });
 
 it('marks each class @internal but the public ones of pest-plugin-browser and the settings of this package', function (): void {
@@ -142,49 +114,6 @@ it('replaces pest-plugin-browser 4.x and 5.x up to the last version whose method
         ->and(Semver::satisfies('6.0.0', $range))->toBeFalse();
 });
 
-it('throws for each setting of a pending page that is not built, before it opens the page', function (string $method): void {
-    expect(fn (): mixed => visit('http://'.closedAddress().'/')->{$method}())
-        ->toThrow(NotImplementedException::class, 'PendingAwaitablePage::'.$method.'() of pest-plugin-browser is not built');
-})->with(notBuilt('Api\PendingAwaitablePage'));
-
-it('throws for each setting of Playwright that is not built', function (string $method): void {
-    $name = substr($method, strlen('static '));
-
-    expect(fn (): mixed => Playwright::{$name}())
-        ->toThrow(NotImplementedException::class, 'Playwright::'.$name.'() of pest-plugin-browser is not built');
-})->with(notBuilt('Playwright\Playwright'));
-
-it('throws for each method of a class of the API that is not built yet, and calls another one undefined', function (string $class): void {
-    $ours = 'SorgeIt\\PestPluginBrowserCdp\\Api\\'.$class;
-    $original = 'Pest\\Browser\\Api\\'.$class;
-
-    foreach (PestPluginBrowser::METHODS['Api\\'.$class] as $method) {
-        $name = str_replace('static ', '', $method);
-        $call = str_starts_with($method, 'static ')
-            ? static fn (): mixed => $original::{$name}()
-            : static fn (): mixed => new $original()->{$name}();
-
-        expect($call)->toThrow(NotImplementedException::class, $class.'::'.$name.'() of pest-plugin-browser is not built');
-    }
-
-    // `visit` is a name that pest-plugin-browser does not have on any of these classes.
-    $undefined = match ($class) {
-        'Livewire' => static fn (): mixed => Livewire::visit(),
-        'From' => static fn (): mixed => new From()->visit(),
-        'TestableLivewire' => static fn (): mixed => new TestableLivewire()->visit(),
-        default => static fn (): mixed => new ArrayablePendingAwaitablePage()->visit(),
-    };
-
-    expect(class_exists($original))->toBeTrue()
-        ->and(built('Api\\'.$class))->toBe([])
-        ->and($undefined)->toThrow(BadMethodCallException::class, 'Call to undefined method '.$ours.'::visit()');
-})->with(['ArrayablePendingAwaitablePage', 'From', 'Livewire', 'TestableLivewire']);
-
-it('throws for each setting of pest()->browser() that is not built', function (string $method): void {
-    expect(fn (): mixed => pest()->browser()->{$method}())
-        ->toThrow(NotImplementedException::class, 'Configuration::'.$method.'() of pest-plugin-browser is not built');
-})->with(notBuilt('Configuration'));
-
 it('gives the settings of pest()->browser() to Playwright, as pest-plugin-browser does', function (): void {
     try {
         expect(pest()->browser()->timeout(1_234)->inDarkMode()->inChrome())->toBeInstanceOf(Configuration::class)
@@ -233,15 +162,19 @@ it('runs headless and closes the browser of the worker, as Playwright of pest-pl
 
     $before = browsers();
     Playwright::close();
+    $headless = Playwright::isHeadless();
 
-    expect(Playwright::isHeadless())->toBeTrue()
+    try {
+        Playwright::headed();
+        $headed = Playwright::isHeadless();
+    } finally {
+        new ReflectionProperty(Playwright::class, 'headless')->setValue(null, true);
+    }
+
+    expect($headless)->toBeTrue()
+        ->and($headed)->toBeFalse()
         ->and($before)->toHaveCount(1)
         ->and(browsers())->toBe([]);
-});
-
-it('throws for a list of URLs to visit(), which is not built', function (): void {
-    expect(fn (): mixed => visit([site().'/index.html', site().'/second.html']))
-        ->toThrow(NotImplementedException::class, 'visit() with a list of URLs is not built');
 });
 
 it('refuses a path without the app of Laravel and names the fix, and starts and stops its server without an error', function (): void {
@@ -251,7 +184,10 @@ it('refuses a path without the app of Laravel and names the fix, and starts and 
 
     expect($server)->toBeInstanceOf(NullableHttpServer::class)
         ->and(fn (): string => Url::from('/index.html'))
-        ->toThrow(BrowserException::class, "The path `/index.html` needs the Laravel app of the test, and no app serves this test. With Laravel, let the test extend your TestCase: pest()->extend(Tests\\TestCase::class)->in('Browser') in tests/Pest.php. Without Laravel, give a full URL.");
+        ->toThrow(BrowserException::class, "The path `/index.html` needs the Laravel app of the test, and no app serves this test. With Laravel, let the test extend your TestCase: pest()->extend(Tests\\TestCase::class)->in('Browser') in tests/Pest.php. Without Laravel, give a full URL.")
+        // A host of withHost() changes nothing without the app.
+        ->and(fn (): mixed => visit('/index.html')->withHost('app.localhost')->url())
+        ->toThrow('The path `/index.html` needs the Laravel app of the test, and no app serves this test.');
 });
 
 it('opens a full URL as given and a host without a scheme with https, as pest-plugin-browser does', function (): void {
@@ -262,7 +198,7 @@ it('opens a full URL as given and a host without a scheme with https, as pest-pl
 
 it('lists each method of pest-plugin-browser in the README with its state', function (): void {
     $readme = (string) file_get_contents(__DIR__.'/../../README.md');
-    preg_match_all('/^\| `([A-Za-z\\\\]+)::([A-Za-z0-9]+)\(\)` \| (built|not yet|out of scope) \|$/m', $readme, $rows, PREG_SET_ORDER);
+    preg_match_all('/^\| `([A-Za-z\\\\]+)::([A-Za-z0-9]+)\(\)` \| (built|out of scope) \|$/m', $readme, $rows, PREG_SET_ORDER);
     $listed = [];
 
     foreach ($rows as [, $class, $method, $state]) {
@@ -279,7 +215,8 @@ it('lists each method of pest-plugin-browser in the README with its state', func
             $expected[$short.'::'.str_replace('static ', '', $method)] = match (true) {
                 in_array($method, $built, true) => 'built',
                 in_array($method, PestPluginBrowser::OUT_OF_SCOPE[$class] ?? [], true) => 'out of scope',
-                default => 'not yet',
+                // A state that the README does not have: each method is built or out of scope.
+                default => 'missing',
             };
         }
     }

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 use PHPUnit\Framework\ExpectationFailedException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserException;
-use SorgeIt\PestPluginBrowserCdp\Exceptions\NotImplementedException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Frame;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
@@ -50,7 +49,7 @@ it('fails for a state or a waitUntil it does not know, and names those it knows'
     expect(fn (): mixed => visit(site().'/index.html')->waitForEvent('idle'))
         ->toThrow(ExpectationFailedException::class, 'state: expected one of (load|domcontentloaded|networkidle), got idle.')
         ->and(fn (): mixed => visit(site().'/index.html', ['waitUntil' => 'idle'])->url())
-        ->toThrow(ExpectationFailedException::class, 'waitUntil: expected one of (load|domcontentloaded|networkidle|commit), got idle.');
+        ->toThrow(ExpectationFailedException::class, 'waitUntil: expected one of (load|domcontentloaded|networkidle|commit)');
 });
 
 it('fails within the timeout when a page hangs, and names the page', function (): void {
@@ -82,7 +81,7 @@ it('takes the timeout 0 as no timeout, as Playwright does', function (): void {
     expect(visit(site().'/slow.php?ms=700', ['timeout' => 0])->script('document.readyState'))->toBe('complete');
 });
 
-it('takes a timeout with a fraction of a millisecond, runs out at once below 0, and names a timeout that is no finite number', function (): void {
+it('takes a timeout with a fraction of a millisecond, runs out at once below 0, and names a timeout that is not a finite number', function (): void {
     $page = visit(site().'/index.html')->page();
     Playwright::setTimeout(500);
 
@@ -157,13 +156,6 @@ it('waits for the state of the option waitUntil', function (): void {
     expect($page->script('document.readyState'))->toBe('interactive')
         ->and(since($start))->toBeLessThan(2_500)
         ->and($page->navigate(site().'/hanging.html?again', ['waitUntil' => 'commit'])->url())->toBe(site().'/hanging.html?again');
-});
-
-it('names an option it does not know', function (): void {
-    expect(fn (): mixed => visit(site().'/index.html', ['extraHTTPHeaders' => ['X-A' => 'b']])->url())
-        ->toThrow(NotImplementedException::class, 'The option `extraHTTPHeaders` of visit() is not built')
-        ->and(fn (): mixed => visit(site().'/index.html')->navigate(site().'/echo.php', ['ignore' => true]))
-        ->toThrow(NotImplementedException::class, 'The option `ignore` of goto() is not built');
 });
 
 it('changes only the timeout of each call inside usingTimeout(), as pest-plugin-browser does', function (): void {

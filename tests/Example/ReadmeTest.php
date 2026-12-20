@@ -21,9 +21,10 @@ it('shows each example of the README as the file that the suite runs, in the ord
     // names none, as its version changes with each release. trim() drops the empty first cell.
     $packages = array_slice(explode(' | ', trim($head, '| ')), 0, -2);
     $unsourced = array_filter($comparison, static fn (array $row): bool => preg_match('/\]\((https:\/\/|#)/', (string) end($row)) !== 1);
-    // Each PHP block of Quick start and Examples, with the test file that holds the same code. The
-    // only other block there is the route of the Laravel example, which the next test checks.
-    preg_match('/^## Quick start\n(.*?)^## Rules for tests\n/ms', $readme, $examples);
+    // Each PHP block of Quick start, Examples and Rules for tests, with the test file that holds the
+    // same code. The only other block there is the route of the Laravel example, which the next
+    // test checks.
+    preg_match('/^## Quick start\n(.*?)^## When to use it and when not to\n/ms', $readme, $examples);
     preg_match_all('/^```php\n(.*?)^```$/ms', $examples[1] ?? '', $blocks);
     $route = (string) file_get_contents(__DIR__.'/routes/web.php');
     $blocks[1] = array_values(array_diff($blocks[1], [substr($route, (int) strpos($route, "\nuse ") + 1)]));
@@ -38,7 +39,7 @@ it('shows each example of the README as the file that the suite runs, in the ord
     expect($headings[1])->toBe([
         'Contents', 'Why this exists', 'Installation', 'Quick start', 'Examples', 'Rules for tests',
         'When to use it and when not to', 'Comparison with pest-plugin-browser and Laravel Dusk', 'Measurements',
-        'Configuration', 'The API of pest-plugin-browser', 'How it works', 'Security', 'Requirements',
+        'Configuration', 'pest-plugin-browser API', 'How it works', 'Security', 'Requirements',
         'Support', 'License', 'About the author',
     ])
         ->and($items[1])->toBe(array_values(array_diff($headings[1], ['Contents'])))
@@ -48,7 +49,7 @@ it('shows each example of the README as the file that the suite runs, in the ord
         ->and($packages)->toHaveCount(2)->each->toMatch('/ \d+\.\d+\.\d+( |$)/')
         ->and((string) file_get_contents(__DIR__.'/../../phpunit.xml'))->toContain('<directory>tests/Example</directory>');
 
-    expect($blocks[1])->toHaveCount(3);
+    expect($blocks[1])->toHaveCount(4);
 
     foreach ($blocks[1] as $block) {
         expect($block)->toStartWith("<?php\n")->toContain("\nit(")
@@ -182,12 +183,12 @@ it('fails a visit of a path without an app with the message of the README', func
         ->toStartWith('The path `/dashboard` needs the Laravel app of the test, and no app serves this test.');
 });
 
-it('lists the built methods of the page in the text as the table of the API does, and counts none', function (): void {
-    $built = array_column(array_filter(readmeTable('| Method | State |'), static fn (array $row): bool => $row[1] === 'built'), 0);
-    $pageBuilt = array_map(static fn (string $method): string => '`'.substr($method, 10), array_values(array_filter($built, static fn (string $method): bool => str_starts_with($method, '`Webpage::'))));
+it('marks each method of the page built in the table of the API, links the text to where each one is described, and counts none', function (): void {
+    $page = array_filter(readmeTable('| Method | State |'), static fn (array $row): bool => str_starts_with($row[0], '`Webpage::'));
     $readme = (string) file_get_contents(__DIR__.'/../../README.md');
-    preg_match('/On `Webpage`, which takes each call on the page, these are built: (.*?)\. Every other/s', $readme, $list);
 
-    expect(preg_split('/,\s+(?:and\s+)?|\s+and\s+/', $list[1] ?? ''))->toBe($pageBuilt)
-        ->and($readme)->not->toMatch('/\b\d+ of (its|pest-plugin-browser\'s) \d+ methods/');
+    expect($page)->not->toBeEmpty()
+        ->and(array_values(array_unique(array_column($page, 1))))->toBe(['built'])
+        ->and(preg_replace('/\s+/', ' ', $readme))->toContain('[Selectors, actions and screenshots](#selectors-actions-and-screenshots) describes each of its methods')
+        ->not->toMatch('/\b\d+ of (its|pest-plugin-browser\'s) \d+ methods/');
 });

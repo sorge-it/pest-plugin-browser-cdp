@@ -12,22 +12,37 @@ declare(strict_types=1);
 namespace SorgeIt\PestPluginBrowserCdp\Playwright;
 
 use Closure;
+use HeadlessChromium\Communication\Connection;
+use HeadlessChromium\Communication\Message;
+use HeadlessChromium\Communication\Session;
 use HeadlessChromium\Page as CdpPage;
 use JsonException;
+use Pest\Support\Container;
+use PHPUnit\Framework\ExpectationFailedException;
+use RuntimeException;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Call;
+use SorgeIt\PestPluginBrowserCdp\Cdp\Connection as CdpConnection;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Json;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Memory;
+use SorgeIt\PestPluginBrowserCdp\Cdp\Quietly;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserException;
+use SorgeIt\PestPluginBrowserCdp\Exceptions\GoneException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\LimitException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
+use SorgeIt\PestPluginBrowserCdp\Support\ImageComparator;
+use SorgeIt\PestPluginBrowserCdp\Support\ImageDiffView;
 use SorgeIt\PestPluginBrowserCdp\Support\JavaScriptSerializer;
+use SorgeIt\PestPluginBrowserCdp\Support\Png;
 use SorgeIt\PestPluginBrowserCdp\Support\Screenshot;
 use SorgeIt\PestPluginBrowserCdp\Support\Selector;
+use SorgeIt\PestPluginBrowserCdp\Support\Shell;
+use Symfony\Component\Console\Output\OutputInterface;
+use UnexpectedValueException;
 
 /**
- * One tab, driven over CDP the way Playwright drives a page: the navigations, the calls and the
- * waits go to its main frame, as in Playwright. `goto()` and `reload()` wait for `load`, and each
- * wait ends at the call timeout of `Playwright` and names the page.
+ * One tab, driven over CDP the way Playwright drives a page: the calls and the waits go to its main
+ * frame, or to the frame of `inFrame()`; the keyboard, the mouse, the screenshot, the viewport, the
+ * history and the reports belong to the tab, as to the `Page` of Playwright.
  *
  * @internal
  */
@@ -45,6 +60,72 @@ final class Page
         })()
         JS;
 
+    /**
+     * The source of each image that pest-plugin-browser counts as broken: complete, but without a
+     * width.
+     */
+    private const string BROKEN_IMAGES = <<<'JS'
+        Array.from(document.images)
+            .filter(img => img.complete && img.naturalWidth === 0)
+            .map(img => img.src)
+        JS;
+
+    /**
+     * As `waitForFunctionExpression()` of Playwright with the polling `raf`: true once the document
+     * is complete, checked at once and then at each frame. After the milliseconds left, it gives
+     * false and stops, as Playwright stops its poll at the timeout.
+     */
+    private const string READY = <<<'JS'
+        new Promise((resolve) => {
+            const end = Date.now() + %d;
+            const next = () => document.readyState === 'complete' ? resolve(true) : Date.now() >= end ? resolve(false) : requestAnimationFrame(next);
+            next();
+        })
+        JS;
+
+    /**
+     * As `addStyleContent()` of Playwright: the style in the head, once it has loaded.
+     */
+    private const string ADD_STYLE = <<<'JS'
+        async (content) => {
+            const style = document.createElement('style');
+            style.type = 'text/css';
+            style.appendChild(document.createTextNode(content));
+            const loaded = new Promise((resolve, reject) => {
+                style.onload = resolve;
+                style.onerror = reject;
+            });
+            document.head.appendChild(style);
+            await loaded;
+        }
+        JS;
+
+    /**
+     * Two frames of the page, as the wait of `rafrafTimeout()` of Playwright.
+     */
+    private const string RAFRAF = 'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))';
+
+    /**
+     * axe-core takes the answers of its own origin only, so it would skip each frame of another
+     * origin, as it does in pest-plugin-browser.
+     */
+    private const string ALL_ORIGINS = 'axe.configure({ allowedOrigins: ["<unsafe_all_origins>"] })';
+
+    /**
+     * The options of a picture that 5.3.0 sends with `screenshot` and `expectScreenshot`.
+     */
+    private const array SCREENSHOT = ['type' => 'png', 'caret' => 'hide', 'animations' => 'disabled', 'scale' => 'css'];
+
+    /**
+     * The source of axe-core, read once for the process.
+     */
+    private static ?string $axe = null;
+
+    /**
+     * The actions that run now, one inside another; only the outermost one waits for slowMo.
+     */
+    private static int $acting = 0;
+
     private bool $strictLocators = true;
 
     /**
@@ -54,39 +135,113 @@ final class Page
      */
     private array $viewport = [1280, 720];
 
-    private readonly Frame $frame;
+    /**
+     * The frame that the calls of a frame of Playwright go to.
+     */
+    private Frame $frame;
+
+    /**
+     * The tab of a page of `inFrame()`; null for the tab itself.
+     */
+    private ?self $tab = null;
+
+    private readonly FrameManager $frames;
 
     private readonly Screenshotter $screenshotter;
 
+    private readonly Keyboard $keyboard;
+
+    private readonly Mouse $mouse;
+
     /**
-     * @var list<array{message: string}>
+     * The connection of the browser, which outlives the page: slowMo waits on it after an action
+     * that closed its own page.
+     */
+    private readonly Connection $connection;
+
+    /**
+     * The reports of each frame of the tab, by the id of the frame, as 5.3.0 keeps them by frame.
+     *
+     * @var array<string, list<array{message: string}>>
      */
     private array $javaScriptErrors = [];
 
     /**
-     * @var list<array{message: string}>
+     * @var array<string, list<array{message: string}>>
      */
     private array $consoleLogs = [];
 
     /**
      * Needs `Inspector.enable` and the binding of `InitScript` on the page, which
      * `Context::newPage()` sends, and `Runtime.enable`, which chrome-php sends.
+     *
+     * @param  string|null  $host  the host of `withHost()`
      */
     public function __construct(
         private readonly CdpPage $page,
         private readonly Context $context,
+        private readonly ?string $host = null,
     ) {
-        $this->frame = new Frame($this->page);
+        $this->connection = $this->page->getSession()->getConnection();
+        $this->frames = new FrameManager(
+            $this->page,
+            fn (Session $session): array => $this->context->frameSetup($session, $this),
+            fn (Session $session): array => $this->context->workerSetup($session, $this),
+        );
+        $this->frame = $this->frames->main();
+        $this->keyboard = new Keyboard($this);
+        $this->mouse = new Mouse($this);
         // As Playwright: the crash is an event of the page, and ends each call of its frame.
         $this->page->getSession()->on('method:Inspector.targetCrashed', function (): void {
             $this->frame->markCrashed();
         });
-        $this->page->getSession()->on('method:Runtime.bindingCalled', function (array $params): void {
+        $this->frames->on('Runtime.bindingCalled', function (array $params): void {
             $this->report($params);
+        });
+        $this->page->getSession()->on('method:Input.dragIntercepted', function (array $params): void {
+            $data = $params['data'] ?? null;
+            $this->mouse->intercepted(is_array($data) ? $data : []);
         });
 
         $scale = $this->context->options()['deviceScaleFactor'] ?? 1;
-        $this->screenshotter = new Screenshotter($this->frame, (is_int($scale) || is_float($scale) ? (float) $scale : 0.0) ?: 1.0);
+        $this->screenshotter = new Screenshotter($this->frames, (is_int($scale) || is_float($scale) ? (float) $scale : 0.0) ?: 1.0);
+    }
+
+    /**
+     * This tab with the calls of a frame of Playwright in the frame, as `withinFrame()` gives it:
+     * the locators, the scripts, the content, the URL, the navigation and its waits.
+     */
+    public function inFrame(Frame $frame): self
+    {
+        $page = clone $this->tab();
+        $page->frame = $frame;
+        $page->tab = $this->tab();
+
+        return $page;
+    }
+
+    /**
+     * The frame that the calls of a frame of Playwright go to.
+     */
+    public function frame(): Frame
+    {
+        return $this->frame;
+    }
+
+    /**
+     * Whether the page is still open and has not crashed, so a call can reach it.
+     */
+    public function isOpen(): bool
+    {
+        return $this->frame->broken() === null;
+    }
+
+    /**
+     * The frames of the tab.
+     */
+    public function frames(): FrameManager
+    {
+        return $this->frames;
     }
 
     /**
@@ -109,7 +264,7 @@ final class Page
     }
 
     /**
-     * @param  string  $selector  CSS, or the text selector of Playwright
+     * @param  string  $selector  a selector of Playwright, with its engines and `>>`
      */
     public function locator(string $selector): Locator
     {
@@ -122,8 +277,8 @@ final class Page
     }
 
     /**
-     * The errors that reached `window` of the page since it opened, in each of its documents, as
-     * pest-plugin-browser records them.
+     * The errors that reached `window` of the frame since it opened, in each of its documents, as
+     * pest-plugin-browser records them: those of the main frame for the tab.
      *
      * @return list<array{message: string}>
      */
@@ -131,12 +286,12 @@ final class Page
     {
         $this->readReports();
 
-        return $this->javaScriptErrors;
+        return $this->tab()->javaScriptErrors[$this->frame->id()] ?? [];
     }
 
     /**
-     * The `console.log()` calls of the page since it opened, in each of its documents, as
-     * pest-plugin-browser records them.
+     * The `console.log()` calls of the frame since it opened, in each of its documents, as
+     * pest-plugin-browser records them: those of the main frame for the tab.
      *
      * @return list<array{message: string}>
      */
@@ -144,7 +299,7 @@ final class Page
     {
         $this->readReports();
 
-        return $this->consoleLogs;
+        return $this->tab()->consoleLogs[$this->frame->id()] ?? [];
     }
 
     /**
@@ -155,10 +310,70 @@ final class Page
      */
     public function screenshot(bool $fullPage = true, ?string $filename = null): string
     {
-        $picture = $this->screenshotter->capture($fullPage, $this->viewport);
+        $picture = $this->picture($fullPage);
 
         // As the screenshot of a failure in pest-plugin-browser: the name comes after the capture.
         return Screenshot::save($picture, $filename ?? Screenshot::name());
+    }
+
+    /**
+     * A PNG of the viewport or of the whole page with the options of pest-plugin-browser: no
+     * caret, no animations, one pixel for each CSS pixel.
+     *
+     * @return string the PNG in base64
+     */
+    public function picture(bool $fullPage): string
+    {
+        return $this->trace('Page', 'screenshot', [...self::SCREENSHOT, 'fullPage' => $fullPage], fn (): string => $this->screenshotter->capture($fullPage, $this->tab()->viewport));
+    }
+
+    /**
+     * Takes a PNG of the element of the selector, as `screenshot()` of a locator of Playwright with
+     * its defaults: once the element is visible and stable, scrolled into view, without a caret,
+     * in device pixels. Saves it through `Screenshot::save()`.
+     *
+     * @return string the name of the file
+     */
+    public function screenshotElement(string $selector, string $filename): string
+    {
+        $locator = $this->locator($selector);
+
+        $picture = $this->trace('ElementHandle', 'screenshot', [], function () use ($locator, $selector): string {
+            // As 5.3.0, whose `querySelector()` finds no element: no wait.
+            if ($locator->count() === 0) {
+                throw new RuntimeException(sprintf('Element not found: no element matches the selector `%s` on %s.', $selector, $this->url()));
+            }
+
+            return $this->screenshotter->element($locator->box(...), $this->tab()->viewport, $locator->frame(...));
+        });
+
+        return Screenshot::save($picture, $filename);
+    }
+
+    /**
+     * Adds a `style` element with the CSS to the head of the frame and waits for its `load`, as
+     * `addStyleTag()` of Playwright with `content`, in the isolated world.
+     */
+    public function addStyleTag(string $content): void
+    {
+        $this->trace('Frame', 'addStyleTag', ['content' => $content], fn (): mixed => $this->frame->call(self::ADD_STYLE, [$content]));
+    }
+
+    /**
+     * As `expectScreenshot()` of Playwright 1.65.1: pictures after 0, 100, 250, 500 ms, then each
+     * 1000 ms. The first goes against the snapshot, each later one against the one before; once
+     * two are equal, the last goes against the snapshot again.
+     *
+     * @param  string  $expected  the PNG of the snapshot
+     * @param  string  $name  of the snapshot, for its diff view
+     *
+     * @throws ExpectationFailedException with the message of Playwright
+     */
+    public function expectScreenshot(bool $fullPage, string $expected, string $name, bool $openDiff = false, int $timeout = 30_000): void
+    {
+        $this->trace('Page', 'expectScreenshot', [...self::SCREENSHOT, 'fullPage' => $fullPage, 'timeout' => $timeout], function () use ($fullPage, $expected, $name, $openDiff, $timeout): void {
+            $this->compareScreenshot($fullPage, $expected, $name, $openDiff, $timeout);
+        });
     }
 
     /**
@@ -180,12 +395,13 @@ final class Page
      * Waits until `$done` holds, within the call timeout.
      *
      * @param  Closure(): bool  $done
+     * @param  int|null  $deadline  of `hrtime(true)`, for a wait that is the first step of an action with one timeout
      */
-    public function waitFor(string $what, Closure $done): void
+    public function waitFor(string $what, Closure $done, ?int $deadline = null): void
     {
         $timeout = Defaults::callTimeout();
 
-        $this->frame->waitUntil($what, $done, hrtime(true) + $timeout * 1_000_000, $timeout);
+        $this->frame->waitUntil($what, $done, $deadline ?? hrtime(true) + $timeout * 1_000_000, $timeout);
     }
 
     /**
@@ -200,51 +416,70 @@ final class Page
     }
 
     /**
-     * Clicks with the left button at the point of the viewport, in CSS pixels. Chrome holds a mouse
-     * move until its next frame, but a press after it makes Chrome run the move at once: as in
-     * Playwright, the three events go out together, then the click waits for the answer to each.
+     * The keyboard of the page, as `page.keyboard` of Playwright: its keys go to the element that
+     * has the focus.
      */
-    public function click(float $x, float $y): void
+    public function keyboard(): Keyboard
     {
-        $this->frame->sendAll([
-            ['Input.dispatchMouseEvent', ['type' => 'mouseMoved', 'x' => $x, 'y' => $y, 'button' => 'none']],
-            ['Input.dispatchMouseEvent', ['type' => 'mousePressed', 'x' => $x, 'y' => $y, 'button' => 'left', 'buttons' => 1, 'clickCount' => 1]],
-            ['Input.dispatchMouseEvent', ['type' => 'mouseReleased', 'x' => $x, 'y' => $y, 'button' => 'left', 'buttons' => 0, 'clickCount' => 1]],
-        ]);
+        return $this->keyboard;
     }
 
     /**
-     * Moves the mouse to the point of the viewport, in CSS pixels, with no button pressed.
+     * The mouse of the page, as `page.mouse` of Playwright: a point in CSS pixels of the viewport.
      */
-    public function hover(float $x, float $y): void
+    public function mouse(): Mouse
     {
-        $this->send('Input.dispatchMouseEvent', ['type' => 'mouseMoved', 'x' => $x, 'y' => $y, 'button' => 'none']);
+        return $this->mouse;
     }
 
     /**
-     * Inserts the text into the element that has the focus, as `keyboard.insertText()` of
-     * Playwright: no key events, and one `input` event for a text of one line.
+     * Waits for a block of text on STDIN, such as a key and Enter on a terminal, as `waitForKey()` of
+     * pest-plugin-browser. Meanwhile the app server answers the page. STDIN at its end goes on at
+     * once; it stays open for the rest of the run.
      */
-    public function insertText(string $text): void
+    public function waitForKey(): void
     {
-        $this->send('Input.insertText', ['text' => $text]);
+        $output = Container::getInstance()->get(OutputInterface::class);
+        assert($output instanceof OutputInterface);
+        $output->writeln('  <info>Press any key to continue...</info>');
+
+        $this->frame->waitUntil('The wait for a key', static function (): bool {
+            $read = [STDIN];
+            $write = null;
+            $except = null;
+
+            if (Quietly::run(static fn (): int|false => stream_select($read, $write, $except, 0)) !== 1) {
+                return false;
+            }
+
+            fread(STDIN, 8_192);
+
+            return true;
+        }, PHP_INT_MAX, Defaults::NO_TIMEOUT);
     }
 
     /**
-     * Presses and releases the key on the element that has the focus.
+     * Runs the action, then waits the milliseconds of `Playwright::slowMo()` while the app answers
+     * the page, also after a failure, as `_doSlowMo()` of Playwright after each call with `slowMo`
+     * in `protocolMetainfo.ts`. An action inside another one does not wait. The trace has it as
+     * the method of the protocol, as `trace()`.
      *
-     * @param  array{key: string, code: string, keyCode: int, text: string}  $key  of `Keyboard::definition()`
+     * @template T
+     *
+     * @param  array<string, mixed>  $params
+     * @param  Closure(): T  $action
+     * @return T
      */
-    public function press(array $key): void
+    public function action(string $class, string $method, array $params, Closure $action): mixed
     {
-        $event = ['key' => $key['key'], 'code' => $key['code'], 'windowsVirtualKeyCode' => $key['keyCode'], 'nativeVirtualKeyCode' => $key['keyCode']];
+        self::$acting++;
 
-        $this->send('Input.dispatchKeyEvent', [
-            'type' => $key['text'] === '' ? 'rawKeyDown' : 'keyDown',
-            ...$event,
-            ...($key['text'] === '' ? [] : ['text' => $key['text'], 'unmodifiedText' => $key['text']]),
-        ]);
-        $this->send('Input.dispatchKeyEvent', ['type' => 'keyUp', ...$event]);
+        try {
+            return $this->trace($class, $method, $params, $action);
+        } finally {
+            self::$acting--;
+            $this->slowDown();
+        }
     }
 
     /**
@@ -255,16 +490,57 @@ final class Page
      */
     public function goto(string $url, array $options = []): self
     {
-        $this->frame->goto($url, $options);
+        $params = ['url' => $url, 'waitUntil' => 'load', ...array_intersect_key($options, ['waitUntil' => true, 'referer' => true])];
+        $this->action('Frame', 'goto', $params, fn () => $this->frame->goto($url, $options));
 
         return $this;
     }
 
     public function reload(): self
     {
-        $this->frame->reload();
+        $this->action('Page', 'reload', ['waitUntil' => 'load'], fn () => $this->tab()->frame->reload());
 
         return $this;
+    }
+
+    /**
+     * Goes back in the history and waits as `goBack()` of Playwright; at the start of the history
+     * it stays.
+     */
+    public function back(): self
+    {
+        $this->action('Page', 'goBack', [], fn () => $this->tab()->frame->back());
+
+        return $this;
+    }
+
+    /**
+     * Goes forward in the history and waits as `goForward()` of Playwright; at the end of the
+     * history it stays.
+     */
+    public function forward(): self
+    {
+        $this->action('Page', 'goForward', [], fn () => $this->tab()->frame->forward());
+
+        return $this;
+    }
+
+    /**
+     * The number of new documents that a navigation of the page has waited for, so a caller can
+     * tell whether its call, such as `back()`, brought one.
+     */
+    public function documents(): int
+    {
+        return $this->tab()->frame->documents();
+    }
+
+    /**
+     * The number of steps in the history that the tab has sent, so a caller can tell whether its
+     * call, such as `back()`, may have moved the page.
+     */
+    public function steps(): int
+    {
+        return $this->tab()->frame->steps();
     }
 
     /**
@@ -277,14 +553,91 @@ final class Page
 
     public function content(): string
     {
-        $content = $this->frame->evaluateRaw(self::CONTENT, isolated: true);
+        $content = $this->trace('Frame', 'content', [], fn (): mixed => $this->frame->evaluateRaw(self::CONTENT, isolated: true));
 
         return is_string($content) ? $content : '';
     }
 
+    /**
+     * The source of each broken image of the document, as pest-plugin-browser reads it, in the
+     * isolated world, as the locators read the page.
+     *
+     * @return list<string>
+     */
+    public function brokenImages(): array
+    {
+        $sources = $this->trace('Frame', 'evaluateExpression', ['expression' => self::BROKEN_IMAGES], fn (): mixed => $this->frame->evaluateRaw(self::BROKEN_IMAGES, isolated: true));
+
+        return is_array($sources) ? array_values(array_filter($sources, is_string(...))) : [];
+    }
+
+    /**
+     * Waits until the document is complete, in the isolated world: a `requestAnimationFrame` of the
+     * page, such as one of fake timers, does not hold the wait. A navigation starts the check again
+     * in the new document, as in Playwright.
+     */
+    public function waitForReadyState(): void
+    {
+        $deadline = hrtime(true) + Defaults::callTimeout() * 1_000_000;
+
+        $this->waitFor('The ready state `complete`', function () use ($deadline): bool {
+            // Each check has the time left, so the wait ends at the timeout that it names.
+            $left = max(1, (int) ceil(($deadline - hrtime(true)) / 1_000_000));
+
+            try {
+                return Playwright::usingTimeout($left, fn (): mixed => $this->frame->evaluateRaw(sprintf(self::READY, $left), isolated: true)) === true;
+            } catch (BrowserException $browserException) {
+                return preg_match('/Inspected target navigated or closed|Execution context was destroyed/', $browserException->getMessage()) === 1 ? false : throw $browserException;
+            }
+        }, $deadline);
+    }
+
+    /**
+     * Loads axe-core into the frame and each frame inside it, where the page runs, as
+     * pest-plugin-browser does: a frame that has `window.axe` keeps it. Each axe it loads takes the
+     * answers of a frame of another origin too. Each frame waits for its document; as axe-core, it
+     * skips a frame inside that the page removes meanwhile.
+     */
+    public function injectAxe(): void
+    {
+        foreach ($this->frames->inside($this->frame) as $frame) {
+            try {
+                $this->loadAxe($frame);
+            } catch (BrowserException|GoneException $exception) {
+                $frame === $this->frame || $this->frames->frame($frame->id()) instanceof Frame ? throw $exception : null;
+            }
+        }
+    }
+
+    /**
+     * The violations of `axe.run()` in the frame, where the page runs, as pest-plugin-browser
+     * asks for them: the run has the timeout, but at least 5000 ms.
+     */
+    public function axe(): mixed
+    {
+        $timeout = max(5_000, Playwright::timeout());
+
+        try {
+            return Playwright::usingTimeout($timeout, fn (): mixed => $this->evaluate('async () => ((await window.axe.run()).violations)'));
+        } catch (TimeoutException $timeoutException) {
+            throw TimeoutException::waiting('The run of `window.axe`', $this->frame->url(), $timeout, $timeoutException);
+        }
+    }
+
+    /**
+     * As `title()` of Playwright: `document.title`, read in the isolated world.
+     */
+    public function title(): string
+    {
+        $title = $this->trace('Frame', 'title', [], fn (): mixed => $this->frame->evaluateRaw('document.title', isolated: true));
+
+        return is_string($title) ? $title : '';
+    }
+
     public function url(): string
     {
-        $url = $this->frame->evaluateRaw('location.href', isolated: true);
+        // 5.3.0 evaluates `() => window.location.href`.
+        $url = $this->trace('Frame', 'evaluateExpression', ['expression' => '() => window.location.href'], fn (): mixed => $this->frame->evaluateRaw('location.href', isolated: true));
 
         return is_string($url) ? $url : $this->frame->url();
     }
@@ -295,6 +648,235 @@ final class Page
      * serializer of Playwright carries it.
      */
     public function evaluate(string $pageFunction): mixed
+    {
+        return $this->trace('Frame', 'evaluateExpression', ['expression' => $pageFunction], fn (): mixed => $this->evaluateInPage($pageFunction));
+    }
+
+    public function setViewportSize(int $width, int $height): void
+    {
+        $this->trace('Page', 'setViewportSize', ['viewportSize' => ['width' => $width, 'height' => $height]], function () use ($width, $height): void {
+            $this->emulateViewport($width, $height);
+        });
+    }
+
+    /**
+     * As `_updateViewport()` of Playwright. The screen is the option `screen` when the page opens;
+     * after `setViewportSize()`, it is the viewport, as in Playwright.
+     *
+     * @param  array{width: int, height: int}|null  $screen  null for the size of the viewport
+     */
+    public function emulateViewport(int $width, int $height, ?array $screen = null): void
+    {
+        $options = $this->context->options();
+        $scale = $options['deviceScaleFactor'] ?? 1;
+        $tab = $this->tab();
+
+        $tab->send('Emulation.setDeviceMetricsOverride', [
+            'width' => $width,
+            'height' => $height,
+            'deviceScaleFactor' => is_int($scale) || is_float($scale) ? $scale : 1,
+            'mobile' => ($options['isMobile'] ?? false) === true,
+            'screenWidth' => $screen['width'] ?? $width,
+            'screenHeight' => $screen['height'] ?? $height,
+        ]);
+        $tab->viewport = [$width, $height];
+    }
+
+    public function context(): Context
+    {
+        return $this->context;
+    }
+
+    /**
+     * The host of `withHost()` that the page opened with, which a path of `navigate()` keeps; null
+     * for the address of the app server.
+     */
+    public function host(): ?string
+    {
+        return $this->host;
+    }
+
+    /**
+     * @param  array<string, mixed>  $params
+     * @return array<array-key, mixed>
+     */
+    public function send(string $method, array $params = [], ?int $timeout = null): array
+    {
+        return $this->tab()->frame->send($method, $params, $timeout);
+    }
+
+    /**
+     * Sends the calls together, then waits for the answer to each, as Playwright sends the events
+     * of a click.
+     *
+     * @param  non-empty-list<array{string, array<string, mixed>}>  $calls  method and params of each call
+     */
+    public function sendAll(array $calls): void
+    {
+        $this->tab()->frame->sendAll($calls);
+    }
+
+    /**
+     * Runs the call as the method of the protocol that 5.3.0 sends for it: an action of the trace
+     * of the context while it records.
+     *
+     * @template T
+     *
+     * @param  array<string, mixed>  $params
+     * @param  Closure(): T  $call
+     * @return T
+     */
+    public function trace(string $class, string $method, array $params, Closure $call): mixed
+    {
+        $tracing = $this->context->tracing();
+
+        return $tracing instanceof Tracing ? $tracing->call($this, $class, $method, $params, $call) : $call();
+    }
+
+    /**
+     * The action of the trace that runs reaches the page now, as `onBeforeInputAction()`: the event
+     * `input` and the snapshot at the action, for a call of the class, or of the method of it.
+     *
+     * @param  array{x: float, y: float}|null  $point  in CSS pixels of the viewport of the page
+     */
+    public function input(string $class, ?string $method = null, ?array $point = null): void
+    {
+        $this->context->tracing()?->input($class, $method, $point);
+    }
+
+    /**
+     * Adds the line to the log of the action of the trace that runs.
+     */
+    public function log(string $message): void
+    {
+        $this->context->tracing()?->log($message);
+    }
+
+    /**
+     * The id of the tab in a trace, as the guid of a page of Playwright.
+     */
+    public function guid(): string
+    {
+        return 'page@'.$this->tab()->page->getSession()->getTargetId();
+    }
+
+    /**
+     * Calls the listener with the parameters of each event of the method in the session of the tab.
+     *
+     * @param  Closure(array<array-key, mixed>): void  $listener
+     */
+    public function listen(string $method, Closure $listener): void
+    {
+        $this->tab()->page->getSession()->on('method:'.$method, $listener);
+    }
+
+    /**
+     * Sends the call to the tab without a wait for its answer.
+     *
+     * @param  array<string, mixed>  $params
+     */
+    public function notify(string $method, array $params): void
+    {
+        $session = $this->tab()->page->getSession();
+        $connection = $session->getConnection();
+        assert($connection instanceof CdpConnection);
+        $connection->sendWithoutAnswer($session, new Message($method, $params));
+    }
+
+    /**
+     * The loop of `expectScreenshot()`.
+     */
+    private function compareScreenshot(bool $fullPage, string $expected, string $name, bool $openDiff, int $timeout): void
+    {
+        $comparator = new ImageComparator;
+        $deadline = hrtime(true) + $timeout * 1_000_000;
+        $intervals = [0, 100, 250, 500];
+        $actual = null;
+
+        try {
+            do {
+                $previous = $actual;
+                $actual = $this->rafrafPicture($fullPage, array_shift($intervals) ?? 1_000, $deadline);
+                $failure = $comparator->compare($actual, $previous ?? $expected);
+
+                if ($failure !== null && hrtime(true) >= $deadline) {
+                    throw $previous === null
+                        ? TimeoutException::waiting('A match with the snapshot', $this->url(), $timeout)
+                        : $this->mismatch('Failed to take two consecutive stable screenshots.', $previous, $actual, $failure, $name, $openDiff);
+                }
+            } while ($failure !== null);
+
+            $failure = $previous === null ? null : $comparator->compare($actual, $expected);
+        } catch (UnexpectedValueException $unexpectedValueException) {
+            throw new ExpectationFailedException($unexpectedValueException->getMessage(), null, $unexpectedValueException);
+        }
+
+        if ($failure !== null) {
+            throw $this->mismatch($failure['message'], $expected, $actual, $failure, $name, $openDiff);
+        }
+    }
+
+    /**
+     * Waits for `Playwright::slowMo()` after the outermost action. As the timer of Playwright, the
+     * wait does not fail, so a failed action keeps its own error.
+     */
+    private function slowDown(): void
+    {
+        if (self::$acting > 0 || Playwright::slowMo() === 0) {
+            return;
+        }
+
+        try {
+            $this->pause(Playwright::slowMo());
+        } catch (GoneException) {
+            // The browser ended during the wait: the next call names it.
+        }
+    }
+
+    /**
+     * Waits the milliseconds while the app answers the page. The browser is read meanwhile, not the
+     * page, which the action may have closed.
+     */
+    private function pause(int $milliseconds): void
+    {
+        $deadline = hrtime(true) + $milliseconds * 1_000_000;
+
+        while (($left = $deadline - hrtime(true)) > 0) {
+            $this->connection->readData();
+            $this->connection->waitForData(min($left / 1e9, 0.05));
+        }
+    }
+
+    /**
+     * The failure of a comparison, once its diff view is written and, with `$openDiff`, opened:
+     * the two pictures that were compared and their diff. A view that cannot be written leaves
+     * the failure of the comparison, with the reason.
+     *
+     * @param  array{width: int, height: int, diff: string}  $failure
+     */
+    private function mismatch(string $message, string $expected, string $actual, array $failure, string $name, bool $openDiff): ExpectationFailedException
+    {
+        $diff = Png::write(['width' => $failure['width'], 'height' => $failure['height'], 'data' => $failure['diff']]);
+        $named = sprintf('[Tests/Browser/Screenshots/ImageDiffView/%s.html]', $name);
+
+        try {
+            $view = ImageDiffView::save($name, ImageDiffView::generate(base64_encode($expected), base64_encode($actual), base64_encode($diff), Screenshot::name()));
+        } catch (BrowserException $browserException) {
+            // The message carries the reason; a cause would show it twice.
+            return new ExpectationFailedException(sprintf('%s The diff view %s could not be written: %s', $message, $named, $browserException->getMessage()));
+        }
+
+        if ($openDiff) {
+            Shell::open($view);
+        }
+
+        return new ExpectationFailedException(sprintf('%s The diff has been saved to %s.', $message, $named));
+    }
+
+    /**
+     * The value of `evaluate()`.
+     */
+    private function evaluateInPage(string $pageFunction): mixed
     {
         $code = trim($pageFunction);
 
@@ -324,67 +906,70 @@ final class Page
         return JavaScriptSerializer::parse($value);
     }
 
-    public function setViewportSize(int $width, int $height): void
-    {
-        $this->emulateViewport($width, $height);
-    }
-
-    public function emulateViewport(int $width, int $height): void
-    {
-        $options = $this->context->options();
-        $scale = $options['deviceScaleFactor'] ?? 1;
-
-        $this->send('Emulation.setDeviceMetricsOverride', [
-            'width' => $width,
-            'height' => $height,
-            'deviceScaleFactor' => is_int($scale) || is_float($scale) ? $scale : 1,
-            'mobile' => ($options['isMobile'] ?? false) === true,
-            'screenWidth' => $width,
-            'screenHeight' => $height,
-        ]);
-        $this->viewport = [$width, $height];
-    }
-
-    public function context(): Context
-    {
-        return $this->context;
-    }
-
     /**
-     * @param  array<string, mixed>  $params
-     * @return array<array-key, mixed>
+     * A picture of the page after two frames and the milliseconds, as `rafrafTimeout()` of
+     * Playwright: both at once, and no wait for 0.
+     *
+     * @param  int  $deadline  of `hrtime(true)`, which ends the wait
+     * @return string the PNG
      */
-    public function send(string $method, array $params = [], ?int $timeout = null): array
+    private function rafrafPicture(bool $fullPage, int $milliseconds, int $deadline): string
     {
-        return $this->frame->send($method, $params, $timeout);
+        if ($milliseconds > 0) {
+            $end = min(hrtime(true) + $milliseconds * 1_000_000, $deadline);
+            $this->tab()->frame->evaluateRaw(self::RAFRAF, isolated: true);
+            $this->wait(max(0, $end - hrtime(true)) / 1e9);
+        }
+
+        return (string) base64_decode($this->picture($fullPage), true);
     }
 
     /**
-     * As 5.3.0: a call to the page first, as each report that the page sent before it comes
+     * Loads axe-core into the frame unless it has `window.axe`.
+     */
+    private function loadAxe(Frame $frame): void
+    {
+        if ($frame->evaluateRaw('typeof window.axe === "undefined"') === true) {
+            $frame->evaluateRaw(self::$axe ??= (string) file_get_contents(dirname(__DIR__, 2).'/resources/js/axe.min.js'));
+            $frame->evaluateRaw(self::ALL_ORIGINS);
+        }
+    }
+
+    /**
+     * The tab that the calls of the page of Playwright go to.
+     */
+    private function tab(): self
+    {
+        return $this->tab ?? $this;
+    }
+
+    /**
+     * As 5.3.0: a call to the frame first, as each report that the frame sent before it comes
      * before its answer.
      */
     private function readReports(): void
     {
-        $this->send('Runtime.evaluate', ['expression' => '0']);
+        $this->frame->send('Runtime.evaluate', ['expression' => '0']);
     }
 
     /**
-     * @param  array<array-key, mixed>  $params  of `Runtime.bindingCalled`
+     * @param  array<array-key, mixed>  $params  of `Runtime.bindingCalled`, with the `frameId` of `FrameManager`
      */
     private function report(array $params): void
     {
         $entry = json_decode(Json::wellFormed(Call::string($params, 'payload')), true);
 
-        // Page code can call the binding too: what is no report is dropped.
+        // Page code can call the binding too: a call that is not a report is dropped.
         if (! is_array($entry)) {
             return;
         }
 
         $message = ['message' => is_string($entry['message'] ?? null) ? $entry['message'] : ''];
+        $frame = Call::string($params, 'frameId');
 
         match ($entry['kind'] ?? null) {
-            'error' => $this->javaScriptErrors[] = $message,
-            'log' => $this->consoleLogs[] = $message,
+            'error' => $this->javaScriptErrors[$frame][] = $message,
+            'log' => $this->consoleLogs[$frame][] = $message,
             default => null,
         };
     }

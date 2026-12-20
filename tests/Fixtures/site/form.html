@@ -37,8 +37,6 @@
     <div class="alert">Profile <b>updated</b></div>
     <input id="paint" type="color">
     <input id="mail" type="email"><input id="secret" type="password"><input id="query" type="search"><input id="phone" type="tel"><input id="link" type="url"><input id="odd" type="datetime">
-    <form><input type="radio" name="size" value="small"><input type="radio" name="size" value="large"></form>
-    <form><input type="radio" name="size" value="large"></form>
     <input name="twin"><input name="twin"><input data-testid="probe">
     <label id="off-label">Off <input disabled></label><label id="fixed-label">Fixed <input readonly></label>
     <div id="plain">Plain</div>
@@ -46,6 +44,8 @@
     <label><span role="switch" id="switch">Switch</span><input id="beside"></label>
     <label><span role="button"><b id="inside">Go</b></span><input id="after"></label>
     <div id="box" role="textbox" contenteditable="true" aria-readonly="true">Box</div>
+    <div id="upper-box" role="Textbox" contenteditable="true" aria-readonly="TRUE">Upper box</div>
+    <table><tr><th id="header" scope="col" contenteditable="true" aria-readonly="true">Header</th></tr></table>
     <div id="host"></div>
     <script>document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<p>Shadow text</p>';</script>
     <div id="hidden" style="display: none">Hidden</div>

@@ -47,11 +47,7 @@ final class Screenshot
     public static function save(string $binary, string $filename): string
     {
         $path = self::path($filename);
-
-        // Another worker may make it at the same time.
-        if (! is_dir(dirname($path)) && ! Quietly::run(static fn (): bool => mkdir(dirname($path), 0o755, true)) && ! is_dir(dirname($path))) {
-            throw new BrowserException(sprintf('The directory of %s could not be created.', $path));
-        }
+        Files::directoryOf($path);
 
         if (file_put_contents($path, (string) base64_decode($binary, true)) === false) {
             throw new BrowserException(sprintf('The screenshot %s could not be written.', $path));
