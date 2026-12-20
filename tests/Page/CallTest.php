@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 use HeadlessChromium\Communication\Connection;
 use HeadlessChromium\Communication\Message;
+use HeadlessChromium\Communication\Session;
 use HeadlessChromium\Page as CdpPage;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Call;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Chrome;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Worker;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\GoneException;
+use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Context;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Frame;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Page;
@@ -157,7 +159,7 @@ it('keeps the user agent of the browser for a page with a locale, without asking
 it('sends the move, the press and the release of a click before it reads an answer, then reads the answer to each, as Playwright does', function (): void {
     $page = visit(site().'/elements.html')->assertSee('Arrived late');
     $connection = workerChrome()->connection();
-    $before = $connection->abandoned();
+    $before = abandonedIds();
     /** @var ArrayObject<int, string> $log */
     $log = new ArrayObject;
     /** @var ArrayObject<int, string> $types */
@@ -193,15 +195,14 @@ it('sends the move, the press and the release of a click before it reads an answ
     // move at once.
     expect($log->getArrayCopy())->toBe(['sent mouseMoved', 'sent mousePressed', 'sent mouseReleased', 'answered mouseMoved', 'answered mousePressed', 'answered mouseReleased'])
         ->and($page->script('window.clicks'))->toBe(1)
-        ->and($connection->abandoned())->toBe($before)
+        ->and(array_diff(abandonedIds(), $before))->toBe([])
         ->and(bufferedAnswers())->toBe(0);
 });
 
 it('fails with the error of the first failing call of those sent together, and drops the answers to the calls after it', function (): void {
     $page = visit(site().'/elements.html');
     $frame = (fn (): Frame => $this->frame)->call($page->page());
-    $connection = workerChrome()->connection();
-    $before = $connection->abandoned();
+    $before = abandonedIds();
 
     expect(fn (): array => $frame->sendAll([
         ['Runtime.evaluate', ['expression' => 'window.first = true']],
@@ -212,6 +213,45 @@ it('fails with the error of the first failing call of those sent together, and d
 
     // The calls after the failing one ran; their answers are dropped when they arrive.
     expect($page->script('[window.first, window.third]'))->toBe([true, true])
-        ->and($connection->abandoned())->toBe($before)
+        ->and(array_diff(abandonedIds(), $before))->toBe([])
         ->and(bufferedAnswers())->toBe(0);
+});
+
+it('settles each call of those sent together on its own, until one deadline, and drops the answers that do not come in time', function (): void {
+    $page = visit(site().'/elements.html')->page();
+    $cdpPage = new ReflectionProperty(Page::class, 'page')->getValue($page);
+    assert($cdpPage instanceof CdpPage);
+    $session = $cdpPage->getSession();
+    $connection = workerChrome()->connection();
+    $before = abandonedIds();
+    $closed = new Session('gone', 'gone', $connection);
+    $closed->destroy();
+
+    $never = ['expression' => 'new Promise(() => {})', 'awaitPromise' => true];
+    $start = hrtime(true);
+
+    // The deadline is 500 ms away; the message names the timeout that it ends, 5000 ms. The frame
+    // of the call `detached` is gone: its call fails as gone, not at the deadline.
+    $results = Call::settleAll([
+        'closed' => [$closed, 'Runtime.evaluate', ['expression' => '1'], null, null],
+        'detached' => [$session, 'Runtime.evaluate', $never, static fn (): string => 'the frame is detached', site().'/frame.html'],
+        'never' => [$session, 'Runtime.evaluate', $never, null, site().'/elements.html'],
+        'error' => [$session, 'Nothing.atAll', [], null, null],
+        'later' => [$session, 'Runtime.evaluate', $never, null, site().'/second.html'],
+        'answer' => [$session, 'Runtime.evaluate', ['expression' => '1 + 1', 'returnByValue' => true], null, null],
+    ], $start + 500_000_000, 5_000);
+    $elapsed = (hrtime(true) - $start) / 1e6;
+    $messages = array_map(static fn (mixed $result): mixed => $result instanceof Throwable ? [$result::class, $result->getMessage()] : $result, $results);
+
+    expect($messages)->toBe([
+        'closed' => [GoneException::class, 'Runtime.evaluate failed: the page is closed.'],
+        'detached' => [GoneException::class, 'Runtime.evaluate failed: the frame is detached.'],
+        'never' => [TimeoutException::class, sprintf('The browser did not respond to Runtime.evaluate within 5000 ms on %s/elements.html.', site())],
+        'error' => [BrowserException::class, "Nothing.atAll failed: -32601 - 'Nothing.atAll' wasn't found"],
+        'later' => [TimeoutException::class, sprintf('The browser did not respond to Runtime.evaluate within 5000 ms on %s/second.html.', site())],
+        'answer' => ['result' => ['type' => 'number', 'value' => 2, 'description' => '2']],
+    ])
+        ->and($elapsed)->toBeLessThan(1_300)
+        // detached, never and later
+        ->and(array_diff(abandonedIds(), $before))->toHaveCount(3);
 });

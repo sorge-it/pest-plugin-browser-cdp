@@ -4,10 +4,11 @@ declare(strict_types=1);
 
 use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\ExpectationFailedException;
-use SorgeIt\PestPluginBrowserCdp\Api\AwaitableWebpage;
 use SorgeIt\PestPluginBrowserCdp\Api\PendingAwaitablePage;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
+use SorgeIt\PestPluginBrowserCdp\Support\PestPluginBrowser;
+use SorgeIt\PestPluginBrowserCdp\Support\Repeat;
 use SorgeIt\PestPluginBrowserCdp\Support\Screenshot;
 
 /**
@@ -97,9 +98,7 @@ it('names the timeout of a call that can change the page, not an expectation tha
     $call = static function () use (&$attempts): never {
         throw array_shift($attempts);
     };
-    $webpage = new ReflectionClass(AwaitableWebpage::class)->newInstanceWithoutConstructor();
-
-    expect(fn (): mixed => new ReflectionMethod(AwaitableWebpage::class, 'repeat')->invoke($webpage, $call, $readOnly))
+    expect(fn (): mixed => Repeat::untilTimeout($call, $readOnly))
         ->toThrow($exception, $message)
         ->and($attempts)->toBe([]);
 })->with([
@@ -115,7 +114,15 @@ it('makes one attempt under a timeout of 1000 ms, also of a script that fails', 
         ->and($page->script('window.runs'))->toBe(1);
 });
 
-it('does not repeat click, press, keys, navigate or refresh after it failed, also when it reached the page (R1)', function (Closure $call, ?Closure $runs, int $within = 4_000): void {
+it('lists word for word the calls that pest-plugin-browser 5.3.0 makes once', function (): void {
+    // The list of `AwaitableWebpage` in v5.3.0, word for word and in its order.
+    expect(PestPluginBrowser::NON_AWAITABLE)->toBe([
+        'assertScreenshotMatches', 'assertNoAccessibilityIssues', 'typeSlowly', 'click', 'rightClick', 'press', 'pressAndWaitFor',
+        'keys', 'drag', 'append', 'withKeyDown', 'withinFrame', 'submit', 'navigate', 'refresh', 'back', 'forward',
+    ]);
+});
+
+it('does not repeat click, press, keys, append, navigate or refresh after it failed, also when it reached the page (R1)', function (Closure $call, ?Closure $runs, int $within = 4_000): void {
     $page = visit(site().'/elements.html');
     $start = hrtime(true);
 
@@ -139,6 +146,21 @@ it('does not repeat click, press, keys, navigate or refresh after it failed, als
     'press' => [
         fn (PendingAwaitablePage $page): mixed => $page->press('.twice'),
         null,
+    ],
+    // A second field of the selector for 2 s fails the append; a repeat would append once the
+    // field is gone, so the value would grow from its 1 character.
+    'append' => [
+        function (PendingAwaitablePage $page): mixed {
+            $page->script("Object.assign(document.querySelector('#first'), { className: 'field', value: 'x' }); const twin = document.body.appendChild(Object.assign(document.createElement('input'), { className: 'field' })); setTimeout(() => twin.remove(), 2000)");
+
+            return $page->append('.field', 'ab');
+        },
+        function (PendingAwaitablePage $page): int {
+            $value = $page->script("document.querySelector('#first').value");
+            assert(is_string($value));
+
+            return strlen($value);
+        },
     ],
     // The first key adds a second field of the selector for 2 s, so the second key fails; a repeat
     // types the first key again once the field is gone.

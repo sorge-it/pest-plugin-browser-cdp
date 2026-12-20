@@ -7,15 +7,23 @@ use HeadlessChromium\Communication\Socket\SocketInterface;
 use HeadlessChromium\Communication\Socket\WaitForDataInterface;
 use Pest\Browser\Api\PendingAwaitablePage;
 use Pest\Mutate\Support\StreamWrapper;
+use Pest\Plugins\Snapshot as SnapshotPlugin;
+use Pest\TestSuite;
 use PHPUnit\Framework\ExpectationFailedException;
+use PHPUnit\Framework\TestCase as PHPUnitTestCase;
 use PHPUnit\Runner\CodeCoverage;
 use SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData;
+use SorgeIt\HttpServer\Server;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Chrome;
+use SorgeIt\PestPluginBrowserCdp\Cdp\Quietly;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Worker;
 use SorgeIt\PestPluginBrowserCdp\Chromium;
 use SorgeIt\PestPluginBrowserCdp\Filters\UsesBrowserTestCaseMethodFilter;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
+use SorgeIt\PestPluginBrowserCdp\ServerManager;
 use SorgeIt\PestPluginBrowserCdp\Support\Screenshot;
+use SorgeIt\PestPluginBrowserCdp\Support\Trace;
+use SorgeIt\PestPluginBrowserCdp\Support\TraceReporter;
 use SorgeIt\PestPluginBrowserCdp\Tests\App\TestCase as AppTestCase;
 use SorgeIt\PestPluginBrowserCdp\Tests\Example\TestCase as ExampleTestCase;
 use SorgeIt\PestPluginBrowserCdp\Tests\TestCase;
@@ -36,8 +44,10 @@ pest()->beforeEach(function (): void {
     Chromium::reset();
 })->afterEach(function (): void {
     // Many tests fail an assertion on purpose, and a failure saves a screenshot as in
-    // pest-plugin-browser; the suite leaves none behind.
+    // pest-plugin-browser; the suite leaves none behind, nor a snapshot or a diff view.
     failureScreenshot();
+    removeSnapshots();
+    Trace::cleanup();
 })->in('DropIn', 'Browser', 'Page', 'Resilience', 'App', 'Example');
 
 uses(AppTestCase::class)->in('App');
@@ -51,16 +61,32 @@ pest()->beforeEach(function (): void {
     putenv('APP_URL');
 })->in('Example/WithoutLaravel');
 
-// A run of the fixtures of `WorkersTest` has the root of this checkout. It leaves the screenshots
-// alone: the workers of the run that started it write there.
+// A run of the fixtures has the root of this checkout. It leaves the screenshots alone: the run
+// that started it writes there.
 if (getenv('CDP_WORKER_FIXTURES') === '1') {
     new ReflectionProperty(UsesBrowserTestCaseMethodFilter::class, 'cleaned')->setValue(null, true);
 }
 
-// The fixtures of `WorkersTest` need the options and signals of its runs.
+// A run that `tests/DropIn/OptionsTest.php` starts with `diff()` in this file, which Pest loads
+// before it hands the arguments to its plugins.
+if (getenv('CDP_WORKER_FIXTURES') === '1' && getenv('CDP_DIFF') === '1') {
+    pest()->browser()->diff();
+}
+
+// A run that `tests/Page/TraceTest.php` starts with `trace()` or `trace(false)` in this file.
+if (getenv('CDP_WORKER_FIXTURES') === '1' && in_array(getenv('CDP_TRACE'), ['open', 'closed'], true)) {
+    pest()->browser()->trace(getenv('CDP_TRACE') === 'open');
+}
+
+// A run that `tests/DropIn/DebugTest.php` starts with `debug()` in this file.
+if (getenv('CDP_WORKER_FIXTURES') === '1' && getenv('CDP_DEBUG') === '1') {
+    pest()->browser()->debug();
+}
+
+// The fixtures need the options, signals and input of the run that starts them.
 pest()->beforeEach(function (): void {
     if (getenv('CDP_WORKER_FIXTURES') !== '1') {
-        $this->markTestSkipped('Runs only from tests/Resilience/WorkersTest.php.');
+        $this->markTestSkipped('Runs only from a test that starts its own run of Pest.');
     }
 })->in('Fixtures');
 
@@ -82,10 +108,25 @@ function failure(callable $call): string
 /**
  * The page of `visit()`, open and loaded: it opens at its first call, so a short timeout that the
  * test sets after it applies only to the call that the test checks.
+ *
+ * @param  array<string, mixed>  $options  the options of `visit()`
  */
-function opened(string $url): PendingAwaitablePage
+function opened(string $url, array $options = []): PendingAwaitablePage
 {
-    $page = visit($url);
+    $page = visit($url, $options);
+    $page->url();
+
+    return $page;
+}
+
+/**
+ * `frames.html`, open, with the frame of another site in its own process, as under site isolation.
+ * The scale factor is 1: Chrome lays out such a frame at half its size under a factor of 2.
+ */
+function framesPage(): PendingAwaitablePage
+{
+    Chromium::addArguments('--site-per-process');
+    $page = visit(site().'/frames.html', ['deviceScaleFactor' => 1]);
     $page->url();
 
     return $page;
@@ -139,7 +180,7 @@ function readmeBlock(string $line, string $language = 'php'): string
 /**
  * The anchors of the headings of a Markdown text, as GitHub makes them: lower case, no punctuation
  * but `-` and `_`, each space a `-`, and `-1`, `-2` for the second and third heading of one name.
- * A line in a code block is no heading.
+ * A line in a code block is not a heading.
  *
  * @return list<string>
  */
@@ -161,7 +202,7 @@ function headingAnchors(string $markdown): array
 
 /**
  * Checks the README table of rules under the heading: ids of the letter from 1, each with one test;
- * a peer of the layers; an original that links PRs of pest-plugin-browser, issues of Pest or Playwright.
+ * a peer of the layers; an original that links PRs or commits of pest-plugin-browser, issues of Pest or Playwright.
  *
  * @param  list<int>  $layers  the numbers of the layers of the table of peers
  */
@@ -178,7 +219,7 @@ function expectRules(string $heading, string $letter, array $layers): void
         }
     }
 
-    $link = '(?:\[pest-plugin-browser #(\d+)\]\(https:\/\/github\.com\/pestphp\/pest-plugin-browser\/pull\/\1\)|\[Pest #(\d+)\]\(https:\/\/github\.com\/pestphp\/pest\/issues\/\2\)|\[Playwright #(\d+)\]\(https:\/\/github\.com\/microsoft\/playwright\/issues\/\3\))';
+    $link = '(?:\[pest-plugin-browser #(\d+)\]\(https:\/\/github\.com\/pestphp\/pest-plugin-browser\/pull\/\1\)|\[Pest #(\d+)\]\(https:\/\/github\.com\/pestphp\/pest\/issues\/\2\)|\[Playwright #(\d+)\]\(https:\/\/github\.com\/microsoft\/playwright\/issues\/\3\)|\[pest-plugin-browser ([0-9a-f]{7})\]\(https:\/\/github\.com\/pestphp\/pest-plugin-browser\/commit\/\4[0-9a-f]{33}\))';
 
     expect($rows)->each->toHaveCount(4)
         ->and(array_merge(...$rows))->each->not->toBe('')
@@ -294,6 +335,14 @@ function sourceClasses(): array
 }
 
 /**
+ * The colour of a pixel of a picture as `#rrggbb`.
+ */
+function pixel(GdImage $image, int $x, int $y): string
+{
+    return sprintf('#%06x', imagecolorat($image, $x, $y) & 0xFFFFFF);
+}
+
+/**
  * The name of the picture that a failure of the running test saved, and the picture removed;
  * null when there is none.
  */
@@ -309,6 +358,94 @@ function failureScreenshot(): ?string
     unlink($path);
 
     return $name;
+}
+
+/**
+ * The snapshot file of Pest for the call of `toMatchSnapshot()` with this number in the test.
+ */
+function snapshotFile(int $call): string
+{
+    $suite = TestSuite::getInstance();
+    $tests = $suite->rootPath.'/'.$suite->testPath;
+    $file = substr($suite->getFilename(), strlen($tests) + 1, -strlen('.php'));
+
+    return sprintf('%s/.pest/snapshots/%s/%s%s.snap', $tests, $file, $suite->getDescription(), $call > 1 ? '__'.$call : '');
+}
+
+/**
+ * Writes the snapshot of the call with this number.
+ */
+function writeSnapshot(int $call, string $content): void
+{
+    if (! is_dir(dirname(snapshotFile($call)))) {
+        mkdir(dirname(snapshotFile($call)), 0o755, true);
+    }
+
+    file_put_contents(snapshotFile($call), $content);
+}
+
+/**
+ * Runs the call as `--update-snapshots` does on Pest 5, so that a missing snapshot is created also
+ * under CI; Pest 4 always creates it.
+ *
+ * @return list<string> the changes that Pest noted, which go
+ */
+function creatingSnapshots(Closure $call): array
+{
+    $plugin = new ReflectionClass(SnapshotPlugin::class);
+    $update = $plugin->hasProperty('updateSnapshots') ? $plugin->getProperty('updateSnapshots') : null;
+    $before = $update?->getValue();
+    $update?->setValue(null, true);
+
+    try {
+        $call();
+    } finally {
+        $update?->setValue(null, $before);
+    }
+
+    return snapshotChanges();
+}
+
+/**
+ * The changes of snapshots that the test noted, removed: Pest marks a test with changes incomplete.
+ *
+ * @return list<string>
+ */
+function snapshotChanges(): array
+{
+    $test = TestSuite::getInstance()->test;
+    assert($test instanceof PHPUnitTestCase);
+    $changes = new ReflectionProperty($test, '__snapshotChanges');
+    /** @var list<string> $noted */
+    $noted = $changes->getValue($test);
+    $changes->setValue($test, []);
+
+    return $noted;
+}
+
+/**
+ * Removes the snapshots and the diff views of the running test, by their exact names: workers of
+ * a parallel run share the directories. The empty snapshot directories go up to `tests`.
+ */
+function removeSnapshots(): void
+{
+    $own = '/^'.preg_quote(TestSuite::getInstance()->getDescription(), '/').'(?:__\d+)?\.(?:snap|html)$/';
+    $snapshots = dirname(snapshotFile(1));
+    $views = Screenshot::dir().'/ImageDiffView';
+
+    foreach ([$snapshots, $views] as $directory) {
+        foreach (is_dir($directory) ? entries($directory) : [] as $entry) {
+            if (preg_match($own, $entry) === 1) {
+                Quietly::run(static fn (): bool => unlink($directory.'/'.$entry));
+            }
+        }
+    }
+
+    // The directory of the diff views stays for another worker; the run after removes it. A
+    // snapshot directory that another test fills or removes meanwhile stays, or is gone.
+    for ($level = 0, $directory = $snapshots; $level < 4 && Quietly::run(static fn (): bool => rmdir($directory)); $level++) {
+        $directory = dirname($directory);
+    }
 }
 
 /**
@@ -377,6 +514,87 @@ function userDataDirectories(): string
 function entries(string $directory): array
 {
     return array_values(array_diff(scandir($directory) ?: [], ['.', '..']));
+}
+
+/**
+ * The entries of a ZIP archive by their names, read as the trace viewer reads them: through the
+ * central directory, also of ZIP64, each entry stored or compressed with deflate, its CRC-32
+ * checked.
+ *
+ * @return array<string, string>
+ */
+function zipEntries(string $file): array
+{
+    $bytes = (string) file_get_contents($file);
+    $end = strrpos($bytes, "PK\x05\x06");
+    assert($end !== false, 'The file '.$file.' has no end of a central directory.');
+    /** @var array{count: int, offset: int} $directory */
+    $directory = unpack('x10/vcount/x4/Voffset', $bytes, $end);
+
+    // ZIP64: the locator before the end names the record with the count and the offset.
+    if ($directory['count'] === 0xFFFF || $directory['offset'] === 0xFFFFFFFF) {
+        /** @var array{signature: int, record: int} $locator */
+        $locator = unpack('Vsignature/x4/Precord', $bytes, $end - 20);
+        assert($locator['signature'] === 0x07064B50);
+        /** @var array{signature: int, count: int, offset: int} $directory */
+        $directory = unpack('Vsignature/x28/Pcount/x8/Poffset', $bytes, $locator['record']);
+        assert($directory['signature'] === 0x06064B50);
+    }
+
+    $entries = [];
+    $at = $directory['offset'];
+
+    for ($index = 0; $index < $directory['count']; $index++) {
+        /** @var array{signature: int, method: int, crc: int, compressed: int, size: int, name: int, extra: int, comment: int, local: int} $entry */
+        $entry = unpack('Vsignature/x6/vmethod/x4/Vcrc/Vcompressed/Vsize/vname/vextra/vcomment/x8/Vlocal', $bytes, $at);
+        assert($entry['signature'] === 0x02014B50);
+        $name = substr($bytes, $at + 46, $entry['name']);
+        $entry = [...$entry, ...zip64Fields($entry, substr($bytes, $at + 46 + $entry['name'], $entry['extra']))];
+        /** @var array{signature: int, name: int, extra: int} $local */
+        $local = unpack('Vsignature/x22/vname/vextra', $bytes, $entry['local']);
+        assert($local['signature'] === 0x04034B50);
+        $data = substr($bytes, $entry['local'] + 30 + $local['name'] + $local['extra'], $entry['compressed']);
+        $content = $entry['method'] === 8 ? gzinflate($data) : $data;
+        assert(is_string($content) && strlen($content) === $entry['size'] && crc32($content) === $entry['crc'], 'The entry '.$name.' is broken.');
+        $entries[$name] = $content;
+        $at += 46 + $entry['name'] + $entry['extra'] + $entry['comment'];
+    }
+
+    return $entries;
+}
+
+/**
+ * The size, the compressed size and the offset of an entry of a central directory that its extra
+ * field of ZIP64 holds: each field of four bytes that is 0xFFFFFFFF, in that order.
+ *
+ * @param  array{size: int, compressed: int, local: int}  $entry
+ * @return array<string, int>
+ */
+function zip64Fields(array $entry, string $extra): array
+{
+    $fields = [];
+
+    for ($at = 0; $at + 4 <= strlen($extra); $at += 4 + $length) {
+        /** @var array{id: int, length: int} $block */
+        $block = unpack('vid/vlength', $extra, $at);
+        $length = $block['length'];
+
+        if ($block['id'] !== 1) {
+            continue;
+        }
+
+        $values = array_values((array) unpack('P*', substr($extra, $at + 4, $length)));
+
+        foreach (['size', 'compressed', 'local'] as $key) {
+            if ($entry[$key] === 0xFFFFFFFF) {
+                $value = array_shift($values);
+                assert(is_int($value));
+                $fields[$key] = $value;
+            }
+        }
+    }
+
+    return $fields;
 }
 
 /**
@@ -511,19 +729,8 @@ function children(int $parent): array
 function php(string $code, array $environment = [], ?Closure $meanwhile = null, array $settings = [], ?string $binary = null, ?string $input = null): array
 {
     $root = dirname(__DIR__);
-    $coverage = null;
-
-    if (extension_loaded('pcov') && ini_get('pcov.enabled') === '1' && CodeCoverage::instance()->isActive()) {
-        $coverage = $root.'/.tmp/coverage/'.bin2hex(random_bytes(6)).'-';
-
-        if (! is_dir(dirname($coverage))) {
-            mkdir(dirname($coverage), 0o755, true);
-        }
-    }
-
-    // Each process writes its own file: a child of pcntl_fork() runs the shutdown function too.
-    // Registered at the shutdown, the collection runs after each shutdown function of the code.
-    $collect = $coverage === null ? '' : sprintf('\pcov\start(); register_shutdown_function(static fn () => register_shutdown_function(static function (): void { \pcov\stop(); file_put_contents(%s.posix_getpid(), serialize(\pcov\collect())); }));', var_export($coverage, true));
+    $coverage = childCoverage();
+    $collect = $coverage === null ? '' : coverageCollector($coverage);
     $process = new Process([$binary ?? PHP_BINARY, ...$settings, '-r', $collect.'require '.var_export($root.'/vendor/autoload.php', true).'; '.$code], $root, $environment, $input);
     $process->start();
 
@@ -535,26 +742,160 @@ function php(string $code, array $environment = [], ?Closure $meanwhile = null, 
     $output = $process->getOutput().$process->getErrorOutput();
 
     if ($coverage !== null) {
-        $files = glob($coverage.'*') ?: [];
-
-        if ($files === []) {
-            throw new LogicException('The PHP process of the test wrote no coverage, such as after a crash. It printed: '.$output);
-        }
-
-        foreach ($files as $file) {
-            $lines = unserialize((string) file_get_contents($file));
-            unlink($file);
-            assert(is_array($lines));
-            // Both classes are internal to PHPUnit and php-code-coverage; only a coverage run uses them.
-            // The factory is the one of the driver of pcov: php-code-coverage 14 renamed the one of 12.
-            /** @var callable(array<non-empty-string, array<positive-int, int>>): RawCodeCoverageData $factory */
-            $factory = [RawCodeCoverageData::class, new ReflectionClass(RawCodeCoverageData::class)->hasMethod('fromLineCoverage') ? 'fromLineCoverage' : 'fromXdebugWithoutPathCoverage'];
-            /** @var array<non-empty-string, array<positive-int, int>> $lines */
-            CodeCoverage::instance()->codeCoverage()->append($factory($lines));
-        }
+        appendChildCoverage($coverage, $output);
     }
 
     return [$output, $exitCode];
+}
+
+/**
+ * The start of the names of the coverage files of a child process, or null when the run collects
+ * no coverage with pcov.
+ */
+function childCoverage(): ?string
+{
+    if (! extension_loaded('pcov') || ini_get('pcov.enabled') !== '1' || ! CodeCoverage::instance()->isActive()) {
+        return null;
+    }
+
+    $coverage = __DIR__.'/../.tmp/coverage/'.bin2hex(random_bytes(6)).'-';
+
+    if (! is_dir(dirname($coverage))) {
+        mkdir(dirname($coverage), 0o755, true);
+    }
+
+    return $coverage;
+}
+
+/**
+ * The code a child process runs first, so its lines count. Each process writes its own files: a
+ * child of pcntl_fork() runs the shutdown function too. The first collection runs before each
+ * shutdown function of the code, as one of them may exit, such as the one of PHPUnit after `dd()`;
+ * the second, registered at the shutdown, runs after them. Each writes a file of its own.
+ */
+function coverageCollector(string $coverage): string
+{
+    return sprintf('\pcov\start(); register_shutdown_function(static function (): void { $write = static fn (int $part) => file_put_contents(%s.posix_getpid().\'-\'.$part, serialize(\pcov\collect())); $write(1); register_shutdown_function(static function () use ($write): void { \pcov\stop(); $write(2); }); });', var_export($coverage, true));
+}
+
+/**
+ * Adds the lines of each process of `childCoverage()` to the coverage of the test.
+ *
+ * @param  string  $output  what the processes printed, for the message when none wrote its lines
+ */
+function appendChildCoverage(string $coverage, string $output): void
+{
+    // The name of a file starts with the id of its process.
+    $files = glob($coverage.'[0-9]*') ?: [];
+
+    if (is_file($coverage.'.php')) {
+        unlink($coverage.'.php');
+    }
+
+    if ($files === []) {
+        throw new LogicException('The PHP process of the test wrote no coverage, such as after a crash. It printed: '.$output);
+    }
+
+    foreach ($files as $file) {
+        $lines = unserialize((string) file_get_contents($file));
+        unlink($file);
+        assert(is_array($lines));
+        // Both classes are internal to PHPUnit and php-code-coverage; only a coverage run uses them.
+        // The factory is the one of the driver of pcov: php-code-coverage 14 renamed the one of 12.
+        /** @var callable(array<non-empty-string, array<positive-int, int>>): RawCodeCoverageData $factory */
+        $factory = [RawCodeCoverageData::class, new ReflectionClass(RawCodeCoverageData::class)->hasMethod('fromLineCoverage') ? 'fromLineCoverage' : 'fromXdebugWithoutPathCoverage'];
+        /** @var array<non-empty-string, array<positive-int, int>> $lines */
+        CodeCoverage::instance()->codeCoverage()->append($factory($lines));
+    }
+}
+
+/**
+ * Pest on fixtures under `tests/Fixtures`, as its own run: not a worker of this run, if this one is
+ * parallel. With the start of `childCoverage()`, its lines count for the test, once
+ * `appendChildCoverage()` takes them.
+ *
+ * @param  list<string>  $arguments
+ * @param  array<string, string|false>  $env  false removes a variable
+ */
+function pestRun(array $arguments, array $env = [], ?string $coverage = null): Process
+{
+    $inherited = array_filter(
+        getenv(),
+        static fn (string $name): bool => in_array($name, ['PARATEST', 'TEST_TOKEN', 'UNIQUE_TEST_TOKEN'], true) || str_starts_with($name, 'PEST_PARALLEL_GLOBAL_'),
+        ARRAY_FILTER_USE_KEY,
+    );
+    $settings = [];
+
+    if ($coverage !== null) {
+        file_put_contents($coverage.'.php', '<?php '.coverageCollector($coverage));
+        $settings = ['-d', 'auto_prepend_file='.$coverage.'.php'];
+    }
+
+    return new Process(
+        [PHP_BINARY, ...$settings, 'vendor/bin/pest', '--colors=never', ...$arguments],
+        dirname(__DIR__),
+        [...array_map(static fn (): false => false, $inherited), 'CDP_WORKER_FIXTURES' => '1', ...$env],
+        timeout: 120,
+    );
+}
+
+/**
+ * A run of `tests/Fixtures/trace`, whose second test fails, with an `open` and an `xdg-open` that
+ * note the address they get, and with a summary of GitHub Actions of its own. It runs outside CI
+ * unless `$env` names a variable of CI.
+ *
+ * @param  list<string>  $arguments
+ * @param  array<string, string>  $env
+ * @return array{output: string, exit: int, opened: list<string>, summary: string, traces: list<string>}
+ */
+function traceRun(array $arguments, array $env = []): array
+{
+    $bin = sys_get_temp_dir().'/cdp-trace-'.bin2hex(random_bytes(6));
+    mkdir($bin);
+    touch($bin.'/summary');
+
+    foreach (['open', 'xdg-open'] as $program) {
+        file_put_contents($bin.'/'.$program, "#!/bin/sh\nprintf '%s\\n' \"\$1\" >> '".$bin."/opened'\n");
+        chmod($bin.'/'.$program, 0o755);
+    }
+
+    /** @var list<string> $ci */
+    $ci = new ReflectionClassConstant(TraceReporter::class, 'CI')->getValue();
+    $coverage = childCoverage();
+    Trace::cleanup();
+
+    try {
+        $run = pestRun([...$arguments, 'tests/Fixtures/trace'], [...array_fill_keys($ci, false), 'PATH' => $bin.':'.getenv('PATH'), 'GITHUB_STEP_SUMMARY' => $bin.'/summary', ...$env], $coverage);
+        // A run of two tests takes seconds, more under coverage; a run that hangs fails the test,
+        // not the job.
+        $run->setTimeout($coverage === null ? 60 : 120);
+        $run->run();
+
+        if ($coverage !== null) {
+            appendChildCoverage($coverage, plainOutput($run));
+        }
+
+        return [
+            'output' => plainOutput($run),
+            'exit' => (int) $run->getExitCode(),
+            'opened' => is_file($bin.'/opened') ? (file($bin.'/opened', FILE_IGNORE_NEW_LINES) ?: []) : [],
+            'summary' => (string) file_get_contents($bin.'/summary'),
+            'traces' => array_map(Trace::relative(...), Trace::saved()),
+        ];
+    } finally {
+        removeTree($bin);
+        // The failed test of the run saved a screenshot too.
+        Quietly::run(static fn (): bool => unlink(Screenshot::path('it_fails_with_a_trace')));
+    }
+}
+
+/**
+ * The output and the error output of a run without their colours: Pest 4.4 colours the summary
+ * of `--parallel` also under `--colors=never`.
+ */
+function plainOutput(Process $run): string
+{
+    return (string) preg_replace('/\e\[[0-9;]*[A-Za-z]/', '', $run->getOutput().$run->getErrorOutput());
 }
 
 /**
@@ -691,6 +1032,18 @@ function bufferedAnswers(): int
 }
 
 /**
+ * The ids of the calls whose answer the connection of this worker gives up. A test compares the
+ * ids, not their count: an answer to a call that an earlier test gave up may come in meanwhile
+ * and take its id out.
+ *
+ * @return list<int>
+ */
+function abandonedIds(): array
+{
+    return workerChrome()->connection()->abandoned();
+}
+
+/**
  * The base URL of a server for the pages in `tests/Fixtures/site`, one for the whole run. Its
  * output goes nowhere, so no pipe fills up; four workers serve a page while another one hangs.
  */
@@ -736,6 +1089,94 @@ function site(): string
     }
 
     return $url = 'http://'.$address;
+}
+
+/**
+ * Runs the test with the URL of a page over HTTPS whose certificate signs itself, so the browser
+ * does not trust it. The server stops when the test returns.
+ *
+ * @param  Closure(string): void  $test
+ */
+function untrustedSite(Closure $test): void
+{
+    fixtureServer('https.php', static function (string $address) use ($test): void {
+        $test('https://'.$address);
+    });
+}
+
+/**
+ * Runs the test with the address of a server of `tests/Fixtures`, which gets it and the arguments.
+ * The server stops when the test returns.
+ *
+ * @param  Closure(string): void  $test
+ */
+function fixtureServer(string $script, Closure $test, string ...$arguments): void
+{
+    $address = closedAddress();
+    $process = new Process([PHP_BINARY, __DIR__.'/Fixtures/'.$script, $address, ...$arguments], timeout: null);
+    $process->disableOutput();
+    $process->start();
+
+    try {
+        $deadline = microtime(true) + 10;
+        set_error_handler(static fn (): bool => true);
+
+        try {
+            while (stream_socket_client('tcp://'.$address) === false) {
+                if (microtime(true) > $deadline || ! $process->isRunning()) {
+                    throw new RuntimeException(sprintf('The fixture server %s did not start on %s', $script, $address));
+                }
+
+                usleep(20_000);
+            }
+        } finally {
+            restore_error_handler();
+        }
+
+        $test($address);
+    } finally {
+        $process->stop(1);
+    }
+}
+
+/**
+ * The answers of the running server to a GET of each target, sent past the browser, one after
+ * the other on one connection.
+ */
+function askServer(string ...$targets): string
+{
+    $server = ServerManager::instance()->served();
+    assert($server instanceof Server);
+
+    return askServerAs($server->address(), ...$targets);
+}
+
+/**
+ * The raw answer of the app server to a GET of each target on one connection, with this `Host`.
+ */
+function askServerAs(string $host, string ...$targets): string
+{
+    $server = ServerManager::instance()->served();
+    assert($server instanceof Server);
+    $client = stream_socket_client('tcp://'.$server->address());
+    assert(is_resource($client));
+    $last = array_key_last($targets);
+
+    foreach ($targets as $i => $target) {
+        fwrite($client, 'GET '.$target." HTTP/1.1\r\nHost: ".$host."\r\n".($i === $last ? "Connection: close\r\n" : '')."\r\n");
+    }
+
+    stream_set_blocking($client, false);
+    $answer = '';
+
+    for ($i = 0; $i < 200 && ! feof($client); $i++) {
+        $server->tick(0.01);
+        $answer .= (string) fread($client, 1 << 16);
+    }
+
+    fclose($client);
+
+    return $answer;
 }
 
 /**

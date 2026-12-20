@@ -55,16 +55,10 @@ it('takes the option reducedMotion of visit() beside the colour scheme, takes a 
     expect(visit(site().'/index.html', ['reducedMotion' => 'reduce'])->inDarkMode()->script("[{$reduced}, ".DARK.']'))->toBe([true, true])
         ->and(visit(site().'/index.html')->script("matchMedia('(prefers-reduced-motion: no-preference)').matches"))->toBeTrue()
         ->and(visit(site().'/index.html', ['colorScheme' => ColorScheme::DARK])->script(DARK))->toBeTrue()
-        ->and(fn (): mixed => visit(site().'/index.html', ['reducedMotion' => 'yes'])->url())
-        ->toThrow(ExpectationFailedException::class, 'The option `reducedMotion` of `visit()` takes `reduce`, `no-preference` or `no-override`, not `"yes"`.')
-        ->and(fn (): mixed => visit(site().'/index.html', ['reducedMotion' => null])->url())
-        ->toThrow(ExpectationFailedException::class, 'not `null`.')
-        ->and(fn (): mixed => visit(site().'/index.html', ['reducedMotion' => MotionWithoutValue::Reduce])->url())
-        ->toThrow(ExpectationFailedException::class, 'not `MotionWithoutValue`.')
-        ->and(fn (): mixed => visit(site().'/index.html', ['reducedMotion' => "\xB1"])->url())
-        ->toThrow(ExpectationFailedException::class, "not `\"\u{FFFD}\"`.")
-        ->and(fn (): mixed => visit(site().'/index.html', ['colorScheme' => 'purple'])->url())
-        ->toThrow(ExpectationFailedException::class, 'The option `colorScheme` of `visit()` takes `light`, `dark`, `no-preference` or `no-override`, not `"purple"`.');
+        ->and(array_map(static fn (mixed $value): string => failure(fn (): mixed => visit(site().'/index.html', ['reducedMotion' => $value])->url()), ['yes', null, MotionWithoutValue::Reduce, "\xB1"]))
+        ->toBe(array_fill(0, 4, 'reducedMotion: expected one of (reduce|no-preference|no-override)'))
+        ->and(failure(fn (): mixed => visit(site().'/index.html', ['colorScheme' => 'purple'])->url()))
+        ->toBe('colorScheme: expected one of (dark|light|no-preference|no-override)');
 });
 
 it('has no preference for reduced motion without the option, as Playwright, and the reduced motion of the host with no-override', function (): void {
@@ -120,6 +114,31 @@ it('gives each page its own context', function (): void {
 
     expect(visit(site().'/index.html')->script("localStorage.getItem('probe')"))->toBeNull()
         ->and($first->script("localStorage.getItem('probe')"))->toBe('1');
+});
+
+it('tells with hasContexts() whether the test opened a page, and starts a new browser after forget()', function (): void {
+    $before = Playwright::hasContexts();
+    $pending = visit(site().'/index.html');
+    $unopened = Playwright::hasContexts();
+    $pending->assertSee('Hello');
+    $opened = Playwright::hasContexts();
+    Playwright::reset();
+    $reset = Playwright::hasContexts();
+
+    visit(site().'/index.html')->assertSee('Hello');
+    $first = browsers();
+    Playwright::forget();
+    $forgotten = [browsers(), Playwright::hasContexts()];
+
+    visit(site().'/index.html')->assertSee('Hello');
+    $second = browsers();
+
+    expect([$before, $unopened, $opened, $reset])->toBe([false, false, true, false])
+        ->and($first)->toHaveCount(1)
+        ->and($forgotten)->toBe([[], false])
+        ->and($second)->toHaveCount(1)
+        ->and($second)->not->toBe($first)
+        ->and(Playwright::hasContexts())->toBeTrue();
 });
 
 it('runs an init script of the context in each document from then on', function (): void {

@@ -8,7 +8,7 @@ use SorgeIt\PestPluginBrowserCdp\Enums\Device;
 
 /**
  * The device of a page that `visit()` opens, as in pest-plugin-browser: the last device of the
- * chain wins, and each call that is no device goes to one pending page, as in 5.2.0 (#272).
+ * chain wins, and each call that is not a device goes to one pending page, as in 5.2.0 (#272).
  *
  * @mixin PendingAwaitablePage
  */
@@ -18,11 +18,13 @@ final class On
 
     /**
      * @param  array<string, mixed>  $options
+     * @param  array<array-key, array<string, mixed>>  $cookies  of `withCookie()` and `withCookies()`
      */
     public function __construct(
         private readonly string $url,
         private readonly array $options,
         private readonly Device $device,
+        private readonly array $cookies,
     ) {}
 
     /**
@@ -30,7 +32,7 @@ final class On
      */
     public function __call(string $name, array $arguments): mixed
     {
-        $this->pending ??= new PendingAwaitablePage($this->url, $this->options, $this->device);
+        $this->pending ??= new PendingAwaitablePage($this->url, $this->options, $this->device, $this->cookies);
 
         return $this->pending->{$name}(...$arguments);
     }
@@ -157,6 +159,6 @@ final class On
 
     private function device(Device $device): self
     {
-        return new self($this->url, $this->options, $device);
+        return new self($this->url, $this->options, $device, $this->cookies);
     }
 }

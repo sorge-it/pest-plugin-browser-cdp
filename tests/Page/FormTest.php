@@ -49,12 +49,6 @@ it('takes one element of the selector of assertSeeIn() with >> nth=N, not one of
         ->toStartWith('Expected to see text [Fresh item] within element [:root section >> nth=1]');
 });
 
-it('checks the first radio of a name and a value with the click that the README gives for radio()', function (): void {
-    $page = visit(site().'/form.html')->click('[name="size"][value="large"] >> nth=0');
-
-    expect($page->script("[...document.querySelectorAll('[name=size]')].map((radio) => radio.checked)"))->toBe([false, true, false]);
-});
-
 it('empties a field with Delete, and sets a date and a colour at once with their input and change events', function (): void {
     $page = visit(site().'/form.html')->fill('#name', '')->fill('#born', ' 2026-11-28 ')->fill('#paint', '#FF0000');
 
@@ -106,6 +100,10 @@ it('waits until a field can take the fill, and names why it could not', function
     'disabled' => ['#off', 'the element is not enabled'],
     'read-only' => ['#locked', 'the element is not editable'],
     'read-only by its role' => ['#box', 'the element is not editable'],
+    // As Playwright 1.65.1 reads them, in lower case.
+    'read-only by its role in upper case' => ['#upper-box', 'the element is not editable'],
+    // The implicit role counts too: a `th` of a column is a column header.
+    'read-only by its implicit role' => ['#header', 'the element is not editable'],
     // The field of the label decides, as in Playwright, not the label.
     'disabled by the field of its label' => ['#off-label', 'the element is not enabled'],
     'read-only by the field of its label' => ['#fixed-label', 'the element is not editable'],

@@ -9,8 +9,12 @@ the exception: report them privately, as [SECURITY.md](SECURITY.md) says.
 
 You need macOS or Linux, Composer, and PHP 8.4 or later with each extension that
 `composer check-platform-reqs --lock` lists, including `ext-posix`, `ext-sockets` and `ext-gd`.
-The suite also needs `ext-pcntl` and `ext-pdo_sqlite`. Line coverage and mutation testing need
-pcov. The browser installer needs `curl`, `unzip` and `zipinfo`.
+The suite also needs `ext-pcntl`, `ext-pdo_sqlite`, `ps` and `lsof`; on Debian, install the
+packages `procps` and `lsof`. Line coverage and mutation testing need pcov. The browser installer
+needs `curl`, `unzip` and `zipinfo`.
+In Docker on macOS, keep the checkout in the container's file system, not on a bind mount: the
+suite puts user data directories and their locks under `.tmp/`, and these locks do not hold on a
+bind mount of Docker Desktop.
 
 ```sh
 composer install
@@ -18,10 +22,11 @@ vendor/bin/cdp-browser install
 composer test
 ```
 
-On a Linux that [the installer supports](https://github.com/sorge-it/cdp-browser-installer#compatibility),
-run `sudo "$(command -v php)" vendor/bin/cdp-browser deps` before the first test: it installs the
-browser's system libraries. On another Linux, see [the
-installer](https://github.com/sorge-it/cdp-browser-installer). On macOS, skip it.
+On Linux, run `sudo "$(command -v php)" vendor/bin/cdp-browser deps` before `install`. `deps`
+installs the browser's system libraries on a Linux that
+[the installer supports](https://github.com/sorge-it/cdp-browser-installer#compatibility). On
+another Linux, see [the installer](https://github.com/sorge-it/cdp-browser-installer). On macOS,
+skip `deps`.
 
 The suite drives a real browser: the `chrome-headless-shell` of `.chrome-version`. If you skip
 `vendor/bin/cdp-browser install`, the first test installs it. On Alpine and other musl systems, see
@@ -35,7 +40,7 @@ on PHP 8.4 and 8.5 and with Pest 4 and Pest 5. CI runs it on Ubuntu (x64, arm64)
 Debian 13 (x64), and on Alpine Linux for musl (x64, arm64, with the system's Chromium).
 
 - The suite runs one test after the other and takes minutes, more under load.
-  `vendor/bin/pest --parallel` runs it in a process for each core. `composer test` gives the suite
+  `vendor/bin/pest --parallel` runs it in one process per core. `composer test` gives the suite
   no time limit.
 - `vendor/bin/pest --testsuite=<name>` runs one suite; the table below names them.
 - `composer.lock` holds Pest 5. For Pest 4, run this, then `composer test`:
@@ -47,27 +52,33 @@ Debian 13 (x64), and on Alpine Linux for musl (x64, arm64, with the system's Chr
   `git checkout composer.lock && composer install` goes back to Pest 5.
 
 - `composer test:coverage` checks for 100% line coverage and needs pcov. A test that starts a PHP
-  process, such as the one of the watchdog, counts the lines of that process under pcov, not under
+  process, such as the watchdog test, counts the lines of that process under pcov, not under
   Xdebug.
 - `composer test:mutation` runs mutation testing on `src/`, one mutant after the other, and needs
-  pcov. It fails below a score of 99%; the run on `main` of 2026-12-08 scored 99.23%. It takes far
-  longer than `composer test`; the `mutation` workflow runs it each week.
+  pcov. It fails below a score of 99%. It takes far longer than `composer test`; the `mutation`
+  workflow runs it each week. In a mutant run on a file of `src/`, `Support\Aliases` sets the
+  aliases when the package's Pest plugin boots, after Pest Mutate has put the mutated file in
+  place, so the class of that file loads from the mutant.
+  `Plugin` loads earlier, when Pest creates its plugins, so its mutants run as the original.
 - `composer lint` runs Rector, then Pint, and fixes what they find.
 
-The `tests` workflow runs on each pull request, on `main`, on each tag `v*` and each week. The
-`pest-plugin-browser API` workflow runs each week, when started by hand, and on a pull request or a
-push to `main` that changes `tests/Fixtures/pest-plugin-browser-*.lock`, `tests/Tools/api.php` or
-the workflow.
+The `tests` workflow runs on each pull request, on each push to `main`, on each tag `v*` and each
+week. The `pest-plugin-browser API` workflow runs each week, when started by hand, and on a pull
+request or a push to `main` that changes `tests/Fixtures/pest-plugin-browser-*.lock`,
+`tests/Tools/api.php` or the workflow. The `speed` workflow runs `make -C demo measure`, then
+`make -C demo check`, each week, when started by hand, and on a pull request or a push to `main`
+that changes `src/`, `demo/`, `composer.json` or the workflow. It fails when the median wall time or
+CPU time of this package is not below that of pest-plugin-browser 5.3.0, in 1 or in 4 processes.
 
 `tests` runs the checks on five stacks: `locked`, the versions of `composer.lock` with Pest 5;
 `pest-4`, the newest versions that Pest 4 allows; `lowest-pest-4` and `lowest-pest-5`, the lowest
-versions that `composer.json` allows with Pest 4 and with Pest 5; and `newest`, the newest
-versions. Each stack runs `composer test`, but `newest` runs `composer test:static` and
-`composer test:coverage` instead. Each stack but `locked` audits what it installed. A job of its
-own runs `composer test:coverage` on the locked versions. Only CI runs the rest of `tests`:
-zizmor and actionlint on the workflows, ESLint on the JavaScript that the package sends to the
-browser, and `composer validate` and `composer audit` on `composer.lock`. ESLint runs in Docker,
-so the package needs no Node:
+versions that `composer.json` allows with Pest 4 and with Pest 5; and `newest`, the newest versions.
+Each stack runs `composer test`, but `newest` runs `composer test:static`, the checks of
+`composer test` without the suite, and `composer test:coverage` instead. Each stack but `locked`
+audits what it installed. A job of its own runs `composer test:coverage` on the locked versions.
+Only CI runs the rest of `tests`: zizmor and actionlint on the workflows, ESLint on the JavaScript
+that the package sends to the browser, and `composer validate` and `composer audit` on
+`composer.lock`. ESLint runs in Docker, so the package needs no Node:
 
 ```sh
 docker build --tag eslint docker/eslint
@@ -98,11 +109,11 @@ a Laravel app of `orchestra/testbench`. There is one suite per domain, and each 
 | `Example` | The examples of the README: each file runs, and the README shows it as it is |
 | `Scope` | Each row out of scope, in [the README](../README.md#scope) and in [Scope](#scope) here, has its guard in `tests/Scope/out.php`, and no guard finds its behavior |
 
-The dist of the package, the archive that Composer installs by default, holds `src/`, the README,
-CHANGELOG, LICENSE and `composer.json`, and also `LICENSES/`, `NOTICE` and
-`THIRD-PARTY-NOTICES.md`: the MIT license asks that each copy of the code of pest-plugin-browser
-carry its copyright notice and license, and the Apache license asks that each copy of the code of
-Playwright carry the license and the notice of Playwright. `.gitattributes` keeps them in it.
+The dist of the package, the archive that Composer installs by default, holds `src/`, `resources/`,
+the README, CHANGELOG, LICENSE and `composer.json`. It also holds `LICENSES/`, `NOTICE` and
+`THIRD-PARTY-NOTICES.md`, for two reasons. The MIT license asks that each copy of the code of
+pest-plugin-browser carry its copyright notice and license. The Apache license asks that each copy
+of the code of Playwright carry Playwright's license and notice. `.gitattributes` keeps them in it.
 
 `sorge-it/http-server` has its own suite in
 [its repository](https://github.com/sorge-it/http-server).
@@ -116,7 +127,7 @@ The repository has rules of its own. They do not change a project that uses the 
 
 | Behavior | Scope |
 |---|---|
-| A differential test against pest-plugin-browser in this suite. The comparison runs by hand, in `demo/`. | out |
+| A differential test against pest-plugin-browser in this suite. The comparison runs in `demo/`, by hand and in the `speed` workflow. | out |
 | A package in `require` that `src/` does not use | out |
 
 - Each row out of scope, in the README and here, has its guard in
@@ -145,26 +156,16 @@ the pull request.
 
 ### A feature
 
-A feature is welcome when it is in the [Scope](#scope). For a method of pest-plugin-browser whose
-row in [the API table](../README.md#the-api-of-pest-plugin-browser) says `not yet`, open a pull
-request with the method, its test and its row set to `built`. Add it to the list of built methods
-in [what it does not do yet](../README.md#what-it-does-not-do-yet), and name it in the CHANGELOG.
-Name the code it takes from pest-plugin-browser or Playwright in `THIRD-PARTY-NOTICES.md`, with the
-copyright notice of each new source. Take the method out of each text of the README that names it
-as missing:
+A feature is welcome when it is within the [scope](#scope). Each method of pest-plugin-browser in
+[the API table](../README.md#pest-plugin-browser-api) is built or out of scope. Open a pull
+request with the change and its test, and name it in the CHANGELOG. Name the code it takes from
+pest-plugin-browser or Playwright in `THIRD-PARTY-NOTICES.md`, with the copyright notice of each new
+source. Update each part of the README that the change affects, such as
+[the rules for tests](../README.md#rules-for-tests),
+[the error messages](../README.md#error-messages) and [the scope](../README.md#scope).
 
-- [the rules for tests](../README.md#rules-for-tests) and [the error
-  messages](../README.md#error-messages);
-- the list of methods not built yet and the options in [what it does not do
-  yet](../README.md#what-it-does-not-do-yet);
-- the Debugging row of [the comparison](../README.md#comparison-with-pest-plugin-browser-and-laravel-dusk);
-- the rows of [calls and retries](../README.md#calls-and-retries) and [the connection to the
-  browser](../README.md#the-connection-to-the-browser);
-- the row of `inFirefox()` and `inSafari()` in [scope](../README.md#scope), which names
-  `--browser` and `Playwright::setDefaultBrowserType()`.
-
-The method keeps the signature and behavior of pest-plugin-browser; a difference needs its reason in
-the README.
+The change keeps the signature of pest-plugin-browser and the behavior that the peers decide; a
+difference needs its reason in the README.
 
 ### Review
 

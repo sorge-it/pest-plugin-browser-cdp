@@ -352,7 +352,7 @@ it('names a watchdog that does not start, and ends the browser and leaves no pro
         removeTree($copies);
     }
 
-    expect($output)->toBe('The watchdog of the browser could not be started.')
+    expect($output)->toBe('The browser watchdog could not be started.')
         ->and(entries($directory))->toBe([])
         ->and((string) shell_exec('ps -A -ww -o args='))->not->toContain($directory);
 });
@@ -461,7 +461,7 @@ it('ends the browser and removes its profile without the autoloader, as Chrome s
 
 /**
  * Starts the script in the background of a shell that ends at once, and gives its process id. It
- * is no child of this process, so it leaves no zombie that answers a signal 0.
+ * is not a child of this process, so it leaves no zombie that answers a signal 0.
  */
 function orphan(string $script): int
 {
@@ -770,7 +770,7 @@ it('ends a browser that does not answer a call of its own at once, starts a new 
 });
 
 it('names each rule of the browser process in the README with its peer, its source and one test that carries its id', function (): void {
-    expectRules('The browser process', 'B', [2, 3, 4]);
+    expectRules('Browser process', 'B', [2, 3, 4]);
 });
 
 it('speaks CDP to the browser of the version that .chrome-version pins, or to the Chromium of the system (C1)', function (): void {
@@ -813,7 +813,7 @@ it('keeps one browser for the tests of a worker, with a new context for each, an
     // As after a test: its contexts close, the browser stays.
     Worker::reset();
     $between = $contexts();
-    // The page opens at its first call, which is no setting.
+    // The page opens at its first call, which is not a setting.
     $axe = visit(site().'/second.html')->script('typeof axe');
 
     expect($first)->toHaveCount(1)
@@ -826,7 +826,7 @@ it('keeps one browser for the tests of a worker, with a new context for each, an
 });
 
 it('names each rule of the connection to the browser in the README with its peer, its source and one test that carries its id', function (): void {
-    expectRules('The connection to the browser', 'C', [2]);
+    expectRules('Browser connection', 'C', [2]);
 });
 
 it('names the binary and its exit code when it ends before DevTools opens, and leaves no profile (C8)', function (): void {

@@ -6,13 +6,11 @@ use Illuminate\Support\Arr;
 use Pest\Browser\Support\GuessLocator;
 use PHPUnit\Framework\ExpectationFailedException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserException;
-use SorgeIt\PestPluginBrowserCdp\Exceptions\NotImplementedException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Frame;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Locator;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
 use SorgeIt\PestPluginBrowserCdp\Support\Screenshot;
-use SorgeIt\PestPluginBrowserCdp\Support\Selector;
 
 it('sees a visible text case-insensitively and with its white space normalized, also across elements', function (): void {
     visit(site().'/elements.html')
@@ -98,12 +96,31 @@ it('waits for a button in an element with aria-disabled, as Playwright does', fu
         ->toBe(sprintf('The click on `#aria-off` did not happen within 500 ms on %s/elements.html: the element is not enabled. %s', site(), TimeoutException::RAISE))
         ->and($page->script('window.ariaClicked ?? false'))->toBeFalse();
 
+    // As Playwright, a click checks the button around a span and the field of a label.
+    $page->script("document.body.insertAdjacentHTML('beforeend', '<button disabled><span id=\"in-disabled\">In</span></button><label id=\"off-label\">Off <input disabled></label>')");
+
+    foreach (['#in-disabled', '#off-label'] as $selector) {
+        expect(withoutPicture(failure(fn (): mixed => $page->click($selector))))
+            ->toBe(sprintf('The click on `%s` did not happen within 500 ms on %s/elements.html: the element is not enabled. %s', $selector, site(), TimeoutException::RAISE));
+    }
+
     // Once the attribute goes, the waiting click happens.
     Playwright::setTimeout(2000);
     $page->script("setTimeout(() => document.querySelector('[aria-disabled]').removeAttribute('aria-disabled'), 200)");
     $page->click('#aria-off');
 
     expect($page->script('window.ariaClicked ?? false'))->toBeTrue();
+});
+
+it('clicks, fills and selects under aria-disabled where the role does not take it or a nearer one is false, as Playwright does', function (): void {
+    $page = opened(site().'/elements.html');
+    $page->script(<<<'JS'
+        document.body.insertAdjacentHTML('beforeend', '<div aria-disabled="true"><span id="aria-span" onclick="window.spanClicked = true">Span</span>'
+            + '<div aria-disabled="false"><input id="aria-field"><select id="aria-select"><option>a</option><option>b</option></select></div></div>');
+        JS);
+
+    expect($page->click('#aria-span')->fill('#aria-field', 'on')->select('#aria-select', 'b')->script("[window.spanClicked ?? false, document.getElementById('aria-field').value, document.getElementById('aria-select').value]"))
+        ->toBe([true, 'on', 'b']);
 });
 
 it('names the whole text that no element has when a click by text waits until the timeout', function (): void {
@@ -295,13 +312,20 @@ it('fails for another path, and names both', function (): void {
         ->toStartWith('Actual path [/elements.html] does not equal expected path [/second.html].');
 });
 
-it('reads an attribute by CSS, by name and by id', function (): void {
-    visit(site().'/elements.html')
+it('reads an attribute by CSS, by name and by id, also of an element that the page adds later', function (): void {
+    $page = visit(site().'/elements.html')
         ->assertAttribute('input[name="title"]', 'readonly', 'readonly')
         ->assertAttribute('title', 'value', 'Imprint')
         ->assertAttribute('second', 'id', 'second')
         ->assertAttributeMissing('input[name="free"]', 'readonly')
         ->assertAttributeMissing('free', 'readonly');
+
+    // Found by its id or name at a later check of the wait, as the original guesses again.
+    $page->script("setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<input id=\"late-title\" title=\"Late\">'), 300)");
+    $page->assertAttribute('late-title', 'title', 'Late');
+
+    $page->script("setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<input name=\"later-free\">'), 300)");
+    $page->assertAttributeMissing('later-free', 'readonly');
 });
 
 it('fails for an attribute of another value or a missing one, and names it', function (): void {
@@ -313,7 +337,9 @@ it('fails for an attribute of another value or a missing one, and names it', fun
         ->and(failure(fn (): mixed => $page->assertAttributeMissing('title', 'readonly')))
         ->toStartWith('Expected element [title] not to have attribute [readonly] on the page initially with the url ['.site().'/elements.html], but it had value [readonly].')
         ->and(withoutPicture(failure(fn (): mixed => $page->assertAttribute('#missing', 'id', 'missing'))))
-        ->toBe('Reading the attribute id of `#missing` did not happen within 500 ms on '.site().'/elements.html: no element matches. '.TimeoutException::RAISE);
+        ->toBe('Reading the attribute id of `#missing` did not happen within 500 ms on '.site().'/elements.html: no element matches. '.TimeoutException::RAISE)
+        ->and(withoutPicture(failure(fn (): mixed => $page->assertAttribute('nowhere', 'id', 'nowhere'))))
+        ->toBe('Reading the attribute id of `[id="nowhere"] or [name="nowhere"] or internal:text="nowhere"s` did not happen within 500 ms on '.site().'/elements.html: no element has this id, name or whole text. '.TimeoutException::RAISE);
 });
 
 it('asserts that an element is visible or missing, at once, and counts no match as missing', function (): void {
@@ -371,18 +397,20 @@ it('waits for the match at the index of `>> nth=N`, and names the selector at th
 
 it('presses keys on the element it focuses, with the key code of each', function (): void {
     $page = visit(site().'/elements.html');
-    // The key code of a letter is the one of its capital, as on a US keyboard.
+    // The key code of a letter is the one of its capital, and `@` the key of `2`, as on a US keyboard.
     $page->script("document.addEventListener('keydown', (event) => { window.codes = [...(window.codes || []), event.keyCode]; })");
     $page->keys('#first', 'Tab')
-        ->keys('html > body', ['Escape', 'a', '7']);
+        ->keys('html > body', ['Escape', 'a', '7', '@', 'F1']);
 
-    expect($page->script('[document.activeElement.id, window.keys, window.codes]'))->toBe(['second', ['Tab', 'Escape', 'a', '7'], [9, 27, 65, 55]]);
+    expect($page->script('[document.activeElement.id, window.keys, window.codes]'))->toBe(['second', ['Tab', 'Escape', 'a', '7', '@', 'F1'], [9, 27, 65, 55, 50, 112]]);
 });
 
 it('types a text into a field with one key for each item of the array, such as from str_split()', function (): void {
     $page = visit(site().'/elements.html');
-
-    expect($page->keys('#first', str_split('Ada Lovelace 7'))->script("document.getElementById('first').value"))->toBe('Ada Lovelace 7');
+    // The field keeps the focus between the keys, so the caret stays after each key and does not go
+    // back to the start, also in a second call.
+    expect($page->keys('#first', str_split('Ada Lovelace 7'))->script("document.getElementById('first').value"))->toBe('Ada Lovelace 7')
+        ->and($page->keys('#first', ['x'])->script("document.getElementById('first').value"))->toBe('Ada Lovelace 7x');
 });
 
 it('submits the form of a field on Enter, as a typed carriage return does', function (): void {
@@ -421,15 +449,10 @@ it('names the wait of a click whose check got no answer before the timeout, as P
         ->and(failureScreenshot())->toBeNull();
 });
 
-it('throws for a key it does not know, and names it', function (string $key): void {
+it('refuses a word or a character without a key of the US layout as no key, and names fill()', function (string $key): void {
     expect(fn (): mixed => visit(site().'/elements.html')->keys('#first', $key))
-        ->toThrow(NotImplementedException::class, 'The key `'.$key.'`');
-})->with(['a modifier' => 'Shift+Tab', 'a character that is no letter A to Z or digit' => '@', 'a key of Playwright' => 'F1']);
-
-it('refuses a word as no key, and names fill()', function (): void {
-    expect(fn (): mixed => visit(site().'/elements.html')->keys('#first', 'Ada'))
-        ->toThrow(InvalidArgumentException::class, "`Ada` is not a key: keys() presses one key for each item of the array, such as keys('#name', ['Enter']); fill() and type() take a text.");
-});
+        ->toThrow(InvalidArgumentException::class, "`{$key}` is not a key: keys() presses one key for each item of the array, such as keys('#name', ['Enter']); fill() and type() take a text.");
+})->with(['a word' => 'Ada', 'a character' => 'é']);
 
 it('sees a text with >> or :visible in it as text, not as a selector of Playwright', function (): void {
     $page = visit(site().'/elements.html');
@@ -523,44 +546,6 @@ it('fails for a selector with a combinator or a comma out of place, or an empty 
     expect(failure(fn (): mixed => $page->assertPresent($selector)))->toContain("SyntaxError: '{$selector}' is not a valid selector.");
 })->with(['#go >', '#go, , p', '#go > > p', 'p:has()', 'p:is(#go, > )', 'x-card::part(x)']);
 
-it('throws for a selector of Playwright beyond CSS and text, and names it', function (): void {
-    expect(fn (): mixed => visit(site().'/elements.html')->click('button:has-text("Go")'))
-        ->toThrow(NotImplementedException::class, 'The selector `button:has-text("Go")`');
-});
-
-it('throws at once for a selector of another engine of Playwright, and names it', function (string $selector): void {
-    $page = visit(site().'/elements.html');
-    $page->url();
-
-    $start = hrtime(true);
-
-    // An explicit selector goes to the locator from click(); a quoted text or a bare XPath only from page().
-    $click = Selector::isExplicit($selector) ? fn (): mixed => $page->click($selector) : function () use ($page, $selector): void {
-        $page->page()->locator($selector)->click();
-    };
-
-    expect($click)->toThrow(NotImplementedException::class, 'The selector `'.$selector.'`')
-        ->and((hrtime(true) - $start) / 1e6)->toBeLessThan(2_500);
-})->with([
-    'text=' => 'text=Go on',
-    'xpath=' => 'xpath=//button',
-    'css=' => 'css=#go',
-    'id=' => 'id=go',
-    'data-testid=' => 'data-testid=go',
-    'role=' => 'role=button',
-    'nth=' => 'nth=0',
-    'a chain' => '.box >> #covered',
-    'nth= inside a chain' => '.twice >> nth=0 >> span',
-    'nth= without an integer' => '.twice >> nth=first',
-    'internal: other than text' => 'internal:role=button',
-    'a name with a space before =' => 'text =Go on',
-    'XPath' => '//button',
-    'XPath in brackets' => '(//button)[1]',
-    'XPath of the parent' => '..',
-    'a text in double quotes' => '"Go on"',
-    'a text in single quotes' => "'Go on'",
-]);
-
 it('finds, clicks and pictures elements on a page that replaces requestAnimationFrame and querySelectorAll (P2)', function (): void {
     $page = visit(site().'/fake-timers.html');
     // The picture has the timeout of the page; 2000 ms leave it room on a loaded host.
@@ -606,20 +591,7 @@ it('waits the seconds it is given', function (): void {
     $page->wait(0.3);
 
     // A wait rounded up to the second would take 1000 ms.
-    expect((hrtime(true) - $start) / 1e6)->toBeGreaterThanOrEqual(300)->toBeLessThan(1_000)
-        ->and(fn (): mixed => $page->wait())->toThrow(NotImplementedException::class, 'wait() without seconds');
-});
-
-it('clicks with no option, as 5.3.0 does without options or with an empty list, and refuses an option of Playwright before it clicks', function (): void {
-    $page = opened(site().'/elements.html');
-    $page->script("document.body.insertAdjacentHTML('beforeend', '<button id=\"counted\" onclick=\"window.clicks = (window.clicks ?? 0) + 1\">Count</button>')");
-
-    $page->click('#counted')->click('#counted', [])->press('#counted', []);
-
-    expect($page->script('window.clicks'))->toBe(3)
-        ->and(fn (): mixed => $page->click('#counted', ['button' => 'right']))->toThrow(NotImplementedException::class, 'The option `button` of click() is not built')
-        ->and(fn (): mixed => $page->press('#counted', ['force' => true]))->toThrow(NotImplementedException::class, 'The option `force` of click() is not built')
-        ->and($page->script('window.clicks'))->toBe(3);
+    expect((hrtime(true) - $start) / 1e6)->toBeGreaterThanOrEqual(300)->toBeLessThan(1_000);
 });
 
 it('finds no JavaScript error on a clean page, and fails on an uncaught error or a rejected promise and names it (R5)', function (): void {
@@ -666,7 +638,7 @@ it('keeps the JavaScript errors and the console logs out of reach of page code t
         ->and($page->page()->consoleLogs())->toBe([['message' => 'logged by the page']]);
 });
 
-it('drops a call of the binding by page code that is no report, and takes a report without a message as an empty one', function (): void {
+it('drops a call of the binding by page code that is not a report, and takes a report without a message as an empty one', function (): void {
     $page = opened(site().'/elements.html');
     $page->script(<<<'JS_WRAP'
     window.__pestBrowserReport('no JSON');
