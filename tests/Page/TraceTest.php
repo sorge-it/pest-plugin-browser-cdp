@@ -11,8 +11,10 @@ use SorgeIt\PestPluginBrowserCdp\Cdp\Chrome;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Worker;
 use SorgeIt\PestPluginBrowserCdp\Chromium;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserException;
+use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
 use SorgeIt\PestPluginBrowserCdp\Filters\UsesBrowserTestCaseMethodFilter;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Context;
+use SorgeIt\PestPluginBrowserCdp\Playwright\Element;
 use SorgeIt\PestPluginBrowserCdp\Playwright\FrameManager;
 use SorgeIt\PestPluginBrowserCdp\Playwright\HarTracer;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Page;
@@ -75,14 +77,18 @@ const TRACE_OBJECT_KEYS = [
  * `protocolMetainfo.ts` of Playwright 1.65.1, from which the trace viewer titles the action.
  */
 const TRACE_METHODS = [
-    'ElementHandle.screenshot', 'Frame.addStyleTag', 'Frame.check', 'Frame.click', 'Frame.content', 'Frame.dragAndDrop',
-    'Frame.evalOnSelectorAll', 'Frame.evaluateExpression', 'Frame.fill', 'Frame.getAttribute', 'Frame.goto', 'Frame.hover',
-    'Frame.innerHTML', 'Frame.inputValue', 'Frame.isChecked', 'Frame.isDisabled', 'Frame.isEnabled', 'Frame.isVisible',
-    'Frame.press', 'Frame.queryCount', 'Frame.selectOption', 'Frame.setInputFiles', 'Frame.textContent', 'Frame.title',
-    'Frame.type', 'Frame.uncheck', 'Page.expectScreenshot', 'Page.goBack', 'Page.goForward', 'Page.keyboardDown',
-    'Page.keyboardInsertText', 'Page.keyboardPress', 'Page.keyboardType', 'Page.keyboardUp', 'Page.mouseClick',
-    'Page.mouseDown', 'Page.mouseMove', 'Page.mouseUp', 'Page.reload', 'Page.screenshot', 'Page.setViewportSize',
-    'Tracing.tracingGroup',
+    'ElementHandle.boundingBox', 'ElementHandle.contentFrame', 'ElementHandle.innerText', 'ElementHandle.ownerFrame',
+    'ElementHandle.screenshot', 'ElementHandle.scrollIntoViewIfNeeded', 'ElementHandle.selectText', 'ElementHandle.tap',
+    'ElementHandle.textContent', 'ElementHandle.waitForElementState', 'Frame.addStyleTag', 'Frame.check', 'Frame.click',
+    'Frame.content', 'Frame.dragAndDrop', 'Frame.evalOnSelectorAll', 'Frame.evaluateExpression',
+    'Frame.evaluateExpressionHandle', 'Frame.fill', 'Frame.getAttribute', 'Frame.goto', 'Frame.hover', 'Frame.innerHTML',
+    'Frame.inputValue', 'Frame.isChecked', 'Frame.isDisabled', 'Frame.isEnabled', 'Frame.isVisible', 'Frame.press',
+    'Frame.queryCount', 'Frame.querySelector', 'Frame.querySelectorAll', 'Frame.selectOption', 'Frame.setInputFiles',
+    'Frame.textContent', 'Frame.title', 'Frame.type', 'Frame.uncheck', 'Frame.waitForFunction', 'Frame.waitForSelector',
+    'JSHandle.evaluateExpression', 'JSHandle.jsonValue', 'Page.expectScreenshot', 'Page.goBack', 'Page.goForward',
+    'Page.keyboardDown', 'Page.keyboardInsertText', 'Page.keyboardPress', 'Page.keyboardType', 'Page.keyboardUp',
+    'Page.mouseClick', 'Page.mouseDown', 'Page.mouseMove', 'Page.mouseUp', 'Page.reload', 'Page.screenshot',
+    'Page.setViewportSize', 'Tracing.tracingGroup',
 ];
 
 /**
@@ -360,9 +366,7 @@ function thrownMessage(Closure $call, string $class = BrowserException::class): 
 function traceDirectory(mixed $page): string
 {
     assert($page instanceof AwaitableWebpage);
-    $tracing = $page->page()->context()->tracing();
-    assert($tracing instanceof Tracing);
-    $directory = new ReflectionProperty(Tracing::class, 'directory')->getValue($tracing);
+    $directory = new ReflectionProperty(Tracing::class, 'directory')->getValue($page->page()->context()->tracing());
     assert(is_string($directory) && is_dir($directory));
 
     return $directory;
@@ -722,7 +726,10 @@ it('names the trace in the failure, lists it on the summary of GitHub Actions, a
     $before = $ran->getValue();
     $ran->setValue(null, true);
     // A trace that no `afterEach()` stopped leaves no temporary files.
-    $leftover = new ReflectionProperty(Tracing::class, 'directory')->getValue(Tracing::start('leftover', []));
+    $tracing = new Tracing([]);
+    $tracing->start('leftover');
+
+    $leftover = new ReflectionProperty(Tracing::class, 'directory')->getValue($tracing);
     withEnvironment(['CI', 'GITHUB_STEP_SUMMARY'], static function () use ($summary, $plugin): void {
         putenv('CI=true');
         putenv('GITHUB_STEP_SUMMARY='.$summary);
@@ -749,9 +756,9 @@ it('reports the saved traces when a trace fails to stop at the end of the run, a
     mkdir(Trace::dir(), 0o755, true);
     touch(Trace::dir().'/saved.zip');
     // A trace that a test left recording, and whose stop fails at the end of the run.
-    Tracing::start('broken', [], static function (): never {
+    new Tracing([], onStop: static function (): never {
         throw new RuntimeException('The trace could not stop.');
-    });
+    })->start('broken');
 
     try {
         $error = withEnvironment(['CI', 'GITHUB_STEP_SUMMARY'], static function () use ($summary): string {
@@ -775,6 +782,138 @@ it('reports the saved traces when a trace fails to stop at the end of the run, a
 
     expect($error)->toBe('The trace could not stop.')
         ->and($summarized)->toContain("\n- `tests/Browser/Traces/saved.zip`\n");
+});
+
+it('tells with isRecording() whether the trace of a page records', function (): void {
+    Playwright::setShouldTrace(false);
+    $before = Tracing::isRecording();
+    opened(site().'/index.html');
+    $during = Tracing::isRecording();
+    Tracing::stopAll(false);
+
+    expect([$before, $during, Tracing::isRecording()])->toBe([false, true, false]);
+});
+
+it('records an open page with its frames and its workers from tracing()->start() on, as Playwright does', function (): void {
+    $fetch = static fn (string $query): string => sprintf("fetch('/network.php?text&%s').then((response) => response.text())", $query);
+    $page = framesPage();
+    $page->script("new Promise((resolve) => { window.worker = new Worker('/dedicated.js'); window.worker.onmessage = () => resolve(true); window.worker.postMessage('/index.html'); })");
+    $page->script("navigator.serviceWorker.register('/worker.js').then(() => navigator.serviceWorker.ready).then(() => true)");
+
+    $tab = $page->page();
+    $tracing = $tab->context()->tracing();
+    $before = $tracing->path();
+    $tracing->start('my trace');
+
+    $during = $tracing->path();
+    $page->script($fetch('page'));
+    $page->withinFrame('#cross', static function (AwaitableWebpage $cross) use ($fetch): void {
+        $cross->script($fetch('frame'));
+    });
+    $page->script("new Promise((resolve) => { window.worker.onmessage = () => resolve(true); window.worker.postMessage('/network.php?text&dedicated'); })");
+    $page->script("navigator.serviceWorker.ready.then((registration) => new Promise((resolve) => { navigator.serviceWorker.addEventListener('message', () => resolve(true), { once: true }); registration.active.postMessage('/network.php?text&service'); }))");
+    $page->script("console.log('recorded')");
+
+    $saved = Tracing::stopAll(true);
+    $entries = zipEntries($saved[0]);
+    $events = traceEvents($entries['trace.trace']);
+    $network = traceEvents($entries['trace.network']);
+    $byUrl = traceEntriesByUrl($network);
+    $site = site();
+    $other = 'http://localhost:'.parse_url($site, PHP_URL_PORT);
+    $main = 'frame@'.$tab->frames()->main()->id();
+    $frameOf = array_column(snapshotsOf($events), 'frameId', 'frameUrl');
+
+    expect([$before, $during, $saved, $tracing->path()])->toBe([null, Trace::path('my trace'), [Trace::path('my trace')], null])
+        ->and([traceFormatErrors($events), traceFormatErrors($network)])->toBe([[], []])
+        ->and(eventsOf($events, 'context-options')[0]['title'] ?? null)->toBe('my trace')
+        ->and(array_column(eventsOf($events, 'event', 'method', 'page'), 'params'))->toBe([['pageId' => $tab->guid()]])
+        ->and(array_column(eventsOf($events, 'console'), 'text'))->toBe(['recorded'])
+        ->and(eventsOf($events, 'screencast-frame'))->not->toBeEmpty()
+        // Only the requests after the start, each in its frame or its worker.
+        ->and($byUrl)->toHaveCount(4)
+        ->and(data_get($byUrl[$site.'/network.php?text&page'] ?? null, '_frameref'))->toBe($main)
+        ->and(data_get($byUrl[$site.'/network.php?text&dedicated'] ?? null, '_frameref'))->toBe($main)
+        ->and(data_get($byUrl[$other.'/network.php?text&frame'] ?? null, '_frameref'))->toBe($frameOf[$other.'/frame.html?name=cross&inner=1'] ?? null)
+        ->and(data_get($byUrl[$site.'/network.php?text&service'] ?? null, '_serviceWorkerRef'))->toStartWith('worker@');
+});
+
+it('fails tracing()->start() while the trace records, and starts another one after its end', function (): void {
+    // With extra headers the domain `Network` is on before the start.
+    $page = opened(site().'/index.html', ['extraHTTPHeaders' => [['name' => 'X-Probe', 'value' => '1']]]);
+    $tracing = $page->page()->context()->tracing();
+    $tracing->start('first');
+
+    $error = thrownMessage(static function () use ($tracing): void {
+        $tracing->start('second');
+    });
+    $page->assertSee('Hello');
+    Tracing::stopAll(false);
+    $tracing->start('third');
+    $page->script("fetch('/network.php?text').then((response) => response.text())");
+    $page->script("console.log('once')");
+
+    $directory = traceText(new ReflectionProperty(Tracing::class, 'directory')->getValue($tracing));
+    // Each change of the page is a frame for Chrome; the answer of the call brings those before it.
+    $filmed = within(5, static function () use ($page, $directory): bool {
+        $page->script("document.body.append('.')");
+
+        return glob($directory.'/*.jpeg') !== [];
+    });
+    $entries = zipEntries(Tracing::stopAll(true)[0]);
+    $events = traceEvents($entries['trace.trace']);
+
+    expect($error)->toBe('Tracing has been already started')
+        ->and(eventsOf($events, 'context-options')[0]['title'] ?? null)->toBe('third')
+        // Each message once, though the page was in the trace before.
+        ->and(array_column(eventsOf($events, 'console'), 'text'))->toBe(['once'])
+        ->and($filmed)->toBeTrue()
+        // The first snapshot holds its text itself, not a reference into the trace before.
+        ->and(json_encode(snapshotsOf($events)[0]['html'] ?? null))->toContain('Hello')
+        ->and(array_keys(traceEntriesByUrl(traceEvents($entries['trace.network']))))->toBe([site().'/network.php?text']);
+});
+
+it('takes back a binding and a trace that a busy page did not answer in time, so the next attempt works', function (): void {
+    $tab = opened(site().'/index.html')->page();
+    $context = $tab->context();
+    $tracing = $context->tracing();
+    // The page answers no call until its loop ends.
+    $tab->notify('Runtime.evaluate', ['expression' => 'const end = Date.now() + 3000; while (Date.now() < end);']);
+    Playwright::setTimeout(500);
+    thrownMessage(static fn (): Context => $context->exposeBinding('answer'), TimeoutException::class);
+    thrownMessage(static function () use ($tracing): void {
+        $tracing->start('busy');
+    }, TimeoutException::class);
+    $failed = [$tracing->path(), Tracing::isRecording()];
+    Playwright::setTimeout(5_000);
+    $context->exposeBinding('answer');
+    $tracing->start('answered');
+
+    $started = [$tracing->path(), Tracing::isRecording()];
+    Tracing::stopAll(false);
+
+    expect($failed)->toBe([null, false])
+        ->and($started)->toBe([Trace::path('answered'), true])
+        ->and($tab->evaluate('typeof window.answer'))->toBe('function');
+});
+
+it('groups the calls of a callback with tracing()->group() under the name, the file and the line, and only runs it without a trace', function (): void {
+    $page = opened(site().'/index.html');
+    $tracing = $page->page()->context()->tracing();
+    $untraced = $tracing->group('Before the trace', '/app/Test.php', 7, static fn (): string => 'ran');
+    $tracing->start('groups');
+
+    $traced = $tracing->group('With a line', '/app/Test.php', 7, static fn (): mixed => $page->page()->title());
+    $tracing->group('Without a line', '/app/Test.php', null, static fn (): null => null);
+    $tracing->group('Without a file', null, 7, static fn (): null => null);
+
+    $events = traceEvents(zipEntries(Tracing::stopAll(true)[0])['trace.trace']);
+    $groups = eventsOf($events, 'before', 'method', 'tracingGroup');
+    $location = static fn (int $line): array => [['file' => '/app/Test.php', 'line' => $line, 'column' => 0]];
+
+    expect([$untraced, $traced])->toBe(['ran', 'Fixture'])
+        ->and(array_map(static fn (array $group): array => [$group['title'] ?? null, $group['stack'] ?? null], $groups))->toBe([['With a line', $location(7)], ['Without a line', $location(0)], ['Without a file', null]])
+        ->and(eventsOf($events, 'before', 'method', 'title')[0]['parentId'] ?? null)->toBe($groups[0]['callId'] ?? '');
 });
 
 it('fails the visit with a trace whose temporary directory cannot be written, and names that directory', function (): void {
@@ -826,7 +965,6 @@ it('keeps the screencast of a long test on disk, not in memory, and removes it w
     Playwright::setShouldTrace(false);
     $page = visit(site().'/index.html')->assertSee('Hello');
     $tracing = $page->page()->context()->tracing();
-    assert($tracing instanceof Tracing);
     $directory = traceDirectory($page);
     $frame = new ReflectionMethod(Tracing::class, 'screencastFrame');
     $data = base64_encode(random_bytes(1 << 20));
@@ -990,11 +1128,13 @@ it('marks the target of each action in the snapshot at its input, so the trace v
     Playwright::setShouldTrace(false);
     $page = visit(site().'/form.html');
     $page->click('#plain')->type('#name', 'Ada')->typeSlowly('#notes', 'Hi', 0)->keys('#name', 'Tab')->check('#tick')->select('#pick', 'One')->hover('#target');
+    $page->page()->locator('#status')->dblclick();
+    $page->page()->locator('#header')->tap();
     Playwright::setTimeout(1_500);
     failure(fn (): mixed => $page->click('#missing'));
     $events = traceEvents(zipEntries(Tracing::stopAll(true)[0])['trace.trace']);
     $calls = array_map(traceText(...), array_column(eventsOf($events, 'before'), 'method', 'callId'));
-    $actions = ['click', 'fill', 'type', 'press', 'check', 'selectOption', 'hover'];
+    $actions = ['click', 'fill', 'type', 'press', 'check', 'selectOption', 'hover', 'dblclick', 'tap'];
     $targets = [];
     // The lines of the wait for the element in the log of each call of a field or a key.
     $waits = [];
@@ -1026,10 +1166,51 @@ it('marks the target of each action in the snapshot at its input, so the trace v
         ['check', 'before' => [], 'action' => ['tick']],
         ['selectOption', 'before' => [], 'action' => ['pick']],
         ['hover', 'before' => [], 'action' => ['target']],
+        ['dblclick', 'before' => [], 'action' => ['status']],
+        ['tap', 'before' => [], 'action' => ['header']],
         ['click', 'before' => []],
     ])
         // The wait for the element before the input logs once, as in Playwright.
         ->and($waits)->toBe(['fill' => 1, 'type' => 1, 'press' => 1, 'selectOption' => 1]);
+});
+
+it('names each call on a handle in the trace, with the snapshots that Playwright takes for it', function (): void {
+    Playwright::setShouldTrace(false);
+    $page = opened(site().'/pointer.html', ['hasTouch' => true])->page();
+    $target = $page->waitForSelector('#target');
+    assert($target instanceof Element);
+    $target->tap();
+    $target->ownerFrame();
+    $target->innerText();
+
+    $page->querySelectorAll('.pair');
+    $page->waitForFunction('true');
+
+    $handle = $page->evaluateHandle('1');
+    $handle->evaluate('(value) => value');
+    $handle->jsonValue();
+
+    $events = traceEvents(zipEntries(Tracing::stopAll(true)[0])['trace.trace']);
+    $calls = array_map(static fn (array $call): string => traceText($call['class'] ?? null).'.'.traceText($call['method'] ?? null), eventsOf($events, 'before'));
+    $phases = [];
+
+    foreach (array_column(eventsOf($events, 'before'), 'callId') as $index => $callId) {
+        $phases[] = [$calls[$index], array_values(array_unique(array_column(array_filter(snapshotsOf($events), static fn (array $snapshot): bool => $snapshot['callId'] === $callId), 'phase')))];
+    }
+
+    expect(traceFormatErrors($events))->toBe([])
+        ->and(array_slice($phases, -10))->toBe([
+            ['Frame.waitForSelector', ['before', 'after']],
+            ['Frame.querySelector', ['before', 'after']],
+            ['ElementHandle.tap', ['before', 'action', 'after']],
+            ['ElementHandle.ownerFrame', []],
+            ['ElementHandle.innerText', ['before', 'after']],
+            ['Frame.querySelectorAll', ['before', 'after']],
+            ['Frame.waitForFunction', ['before', 'after']],
+            ['Frame.evaluateExpressionHandle', ['before', 'after']],
+            ['JSHandle.evaluateExpression', ['before', 'after']],
+            ['JSHandle.jsonValue', []],
+        ]);
 });
 
 it('keeps each WebSocket of the page with its frames in the trace, as Playwright does', function (): void {
@@ -1065,10 +1246,27 @@ it('keeps each WebSocket of the page with its frames in the trace, as Playwright
             // Each frame with its direction, its opcode and its data; a binary frame in Base64.
             ->and($data('send'))->toBe([[1, 'Hello'], [2, base64_encode("\x01\x02\x03\x04")]])
             ->and($data('receive'))->toBe([[1, 'echo Hello'], [2, base64_encode("\x01\x02\x03\x04")]])
-            ->and(data_get($echo, 'time'))->toBe(max($times) - min($times))
+            // `eventsOf()` turns a whole number of milliseconds into an int.
+            ->and(data_get($echo, 'time'))->toEqual(max($times) - min($times))
             ->and(data_get($echo, 'response._transferSize'))->toBe((is_int($headersSize) ? $headersSize : 0) + $received)
             // The WebSocket that stays open goes at the end of the trace, without frames.
             ->and($of($idle, 'response.status', 'time', 'response.content._file'))->toBe([101, -1, null]);
+    });
+});
+
+it('saves the trace of a page that the test closed, with its open WebSocket and the call without a snapshot', function (): void {
+    fixtureServer('websocket.php', static function (string $address): void {
+        Playwright::setShouldTrace(false);
+        $page = visit(site().'/websocket.html?ws='.$address)->assertSeeIn('#log', 'idle open');
+        $page->page()->close();
+        $entries = zipEntries(Tracing::stopAll(true)[0]);
+        $events = traceEvents($entries['trace.trace']);
+        $closes = eventsOf($events, 'before', 'method', 'close');
+        $close = $closes[0]['callId'] ?? null;
+
+        expect(array_column($closes, 'class'))->toBe(['Page'])
+            ->and(array_filter(snapshotsOf($events), static fn (array $snapshot): bool => $snapshot['callId'] === $close))->toBe([])
+            ->and(data_get(traceEntriesByUrl(traceEvents($entries['trace.network'])), ['ws://'.$address.'/idle', 'pageref']))->toBe(data_get(eventsOf($events, 'event')[0] ?? null, 'params.pageId'));
     });
 });
 
@@ -1228,7 +1426,9 @@ it('keeps no frame of a WebSocket with PLAYWRIGHT_TRACING_NO_WEBSOCKET_FRAMES, b
     $record('lost', $lost, false);
     $record('kept', $append, false);
     $of = static fn (int $index, string ...$keys): array => array_map(static fn (string $key): mixed => data_get($written[$index] ?? null, $key), $keys);
-    $tracing = Tracing::start('unwritable', []);
+    $tracing = new Tracing([]);
+    $tracing->start('unwritable');
+
     $resource = new ReflectionMethod(Tracing::class, 'appendResource')->invoke($tracing, 'missing/frames.jsonl', ['type' => 'send']);
     $body = new ReflectionMethod(Tracing::class, 'storedResource')->invoke($tracing, 'missing/body.html', '<p>');
     Tracing::stopAll(false);
@@ -1419,7 +1619,6 @@ it('records each kind of request as harTracer.ts does, also those that a page se
     $traced = opened(site().'/frames.html');
     $tab = $traced->page();
     $tracing = $tab->context()->tracing();
-    assert($tracing instanceof Tracing);
     $parents = new ReflectionProperty(FrameManager::class, 'parents');
     $parents->setValue($tab->frames(), [...(array) $parents->getValue($tab->frames()), 'cdp-probe' => $tab->frames()->main()->id()]);
 
@@ -1629,7 +1828,6 @@ it('gives the page no user activation with the snapshots of a trace, as Playwrig
     Playwright::setShouldTrace(false);
     $tab = opened(site().'/frames.html')->page();
     $tracing = $tab->context()->tracing();
-    assert($tracing instanceof Tracing);
     // A frame that only the snapshots reach: the calls of the visit already made the page active.
     $evaluate = static fn (string $expression): mixed => data_get($tab->send('Runtime.evaluate', ['expression' => $expression, 'awaitPromise' => true, 'returnByValue' => true]), 'result.value');
     $evaluate("new Promise((resolve) => document.body.append(Object.assign(document.createElement('iframe'), { id: 'fresh', srcdoc: '<p>Fresh</p>', onload: () => resolve(true) })))");
@@ -1707,10 +1905,12 @@ it('turns the domain Network off again in each session at the end of the trace, 
 });
 
 it('fails the end of the trace with the error of its callback, after it saved the trace', function (): void {
-    $tracing = Tracing::start('callback', [], static function (): void {
+    $tracing = new Tracing([], onStop: static function (): void {
         throw new RuntimeException('The network did not turn off.');
     });
-    $path = traceText(new ReflectionProperty(Tracing::class, 'path')->getValue($tracing));
+    $tracing->start('callback');
+
+    $path = traceText($tracing->path());
     $thrown = '';
 
     try {
@@ -1728,7 +1928,8 @@ it('saves the trace and removes its directory when the browser has ended before 
 
     try {
         $context = Context::create($chrome, []);
-        $tracing = $context->trace('ended browser');
+        $tracing = $context->tracing();
+        $tracing->start('ended browser');
         $context->newPage()->goto(site().'/index.html');
         $directory = new ReflectionProperty(Tracing::class, 'directory')->getValue($tracing);
         new Process(['kill', '-9', (string) $chrome->pid()])->run();

@@ -65,6 +65,21 @@ it('calls a function with the argument null', function (): void {
     expect($this->webpage->script('(x = 5) => x'))->toBeNull();
 });
 
+it('gives the function of evaluate() its argument with the types of 5.3.0', function (): void {
+    $argument = [
+        'list' => [1, 'é"', true, null, 1.5],
+        'empty' => [],
+        'numbers' => [NAN, INF, -INF],
+        'big' => PHP_INT_MAX,
+        'date' => new DateTimeImmutable('2026-01-02T03:04:05+00:00'),
+        'object' => (object) ['name' => 'Ada'],
+    ];
+
+    expect($this->webpage->page()->evaluate('(x) => x + 1', 41))->toBe(42)
+        ->and($this->webpage->page()->evaluate('(x) => [x.list, Array.isArray(x.empty), x.numbers.map(String), typeof x.big, String(x.big), x.date.toISOString(), x.object.name]', $argument))
+        ->toBe([[1, 'é"', true, null, 1.5], false, ['NaN', 'Infinity', '-Infinity'], 'bigint', '9223372036854775807', '2026-01-02T03:04:05.000Z', 'Ada']);
+});
+
 it('keeps a const of one call out of the next', function (): void {
     expect($this->webpage->script('const a = 1; a'))->toBe(1)
         ->and($this->webpage->script('const a = 2; a'))->toBe(2);
@@ -91,6 +106,35 @@ it('fails with the error of the page and names the page', function (string $scri
 it('fails for a value of a page that replaced JSON.stringify, and names the page', function (): void {
     expect(fn (): mixed => $this->webpage->page()->evaluate('JSON.stringify = () => "{"; 1'))
         ->toThrow(BrowserException::class, 'The value of the script on '.site().'/index.html is not valid JSON: Syntax error');
+});
+
+it('calls a function with the list of the elements of a locator and an argument, where the page runs', function (): void {
+    $page = visit(site().'/form.html');
+    $page->script('window.marker = "page"');
+
+    $twins = $page->page()->locator('input[name=twin]');
+    $argument = [
+        'list' => [1, 'a', null, true],
+        'object' => (object) ['key' => 0.5],
+        'none' => [],
+        'big' => PHP_INT_MAX,
+        'date' => new DateTimeImmutable('1970-01-01T00:00:01Z'),
+        'numbers' => [NAN, INF, -INF],
+    ];
+
+    expect($twins->evaluateAll('(elements, suffix) => elements.map((element) => element.name + suffix)', '!'))->toBe(['twin!', 'twin!'])
+        ->and($twins->evaluateAll('async function (elements) { return [Array.isArray(elements), window.marker]; }'))->toBe([true, 'page'])
+        ->and($twins->evaluateAll('(elements) => elements[0]'))->toBe('ref: <Node>')
+        ->and($page->page()->locator('#missing')->evaluateAll('(elements, none) => [elements.length, none]'))->toBe([0, null])
+        ->and($page->page()->locator('#missing >> internal:control=enter-frame >> p')->evaluateAll('(elements) => elements.length'))->toBe(0)
+        ->and($twins->evaluateAll('(elements, { list, object, none, big, date, numbers }) => [list, object, JSON.stringify(none), String(big), date.getTime(), numbers.map(String)]', $argument))
+        ->toBe([[1, 'a', null, true], ['key' => 0.5], '{}', '9223372036854775807', 1_000, ['NaN', 'Infinity', '-Infinity']])
+        ->and(fn (): mixed => $twins->evaluateAll('() => { throw new Error("boom") }'))
+        ->toThrow(BrowserException::class, 'The script failed on '.site().'/form.html: Error: boom');
+});
+
+it('calls a function with the elements of a page whose policy forbids each script', function (): void {
+    expect(visit(site().'/csp.php')->page()->locator('#state')->evaluateAll('(elements) => elements[0].textContent'))->toBe('blocked');
 });
 
 it('keeps the error of the browser as the cause of the failure', function (): void {

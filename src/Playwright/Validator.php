@@ -54,6 +54,17 @@ final class Validator
             : throw self::invalid(sprintf('%s: expected %s, got undefined', self::path($path, $key), $expected));
     }
 
+    /**
+     * The timeout of the options in milliseconds, as the client of 5.3.0 reads it: null for one that
+     * is no number.
+     *
+     * @param  array<array-key, mixed>  $options
+     */
+    public static function timeout(array $options): ?int
+    {
+        return is_numeric($options['timeout'] ?? null) ? (int) $options['timeout'] : null;
+    }
+
     public static function string(mixed $value, string $path): string
     {
         return is_string($value) ? $value : throw self::invalid(sprintf('%s: expected string, got %s', $path, self::type($value)));
@@ -124,6 +135,22 @@ final class Validator
         }
 
         return $value;
+    }
+
+    /**
+     * As the type `Point` of Playwright: an object with the floats `x` and `y`. A list is an array
+     * of JavaScript, which has no `x`.
+     *
+     * @return array{x: float, y: float}
+     */
+    public static function point(mixed $value, string $path): array
+    {
+        $point = self::object($value, $path);
+
+        return [
+            'x' => self::required($point, 'x', $path, 'float', self::float(...)),
+            'y' => self::required($point, 'y', $path, 'float', self::float(...)),
+        ];
     }
 
     private static function path(string $path, string $key): string

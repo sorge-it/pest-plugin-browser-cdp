@@ -19,6 +19,7 @@ use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\GoneException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\NotImplementedException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
+use SorgeIt\PestPluginBrowserCdp\Support\JavaScriptSerializer;
 use SorgeIt\PestPluginBrowserCdp\Support\Selector;
 
 /**
@@ -26,9 +27,9 @@ use SorgeIt\PestPluginBrowserCdp\Support\Selector;
  * A strict locator fails when more than one element matches; an action waits until an element
  * matches, and a click until it can take the click.
  *
- * @phpstan-type Answer array{count: int, visible?: mixed, value?: mixed, wait?: mixed, x?: mixed, y?: mixed, blocked?: mixed, error?: mixed, input?: mixed, checked?: mixed, radio?: mixed, indeterminate?: mixed, disabled?: mixed, focused?: mixed, invalid?: mixed, out?: mixed, failed?: mixed, enter?: mixed, any?: mixed}
+ * Public API are the methods that `Locator` of pest-plugin-browser 5.3.0 has.
  *
- * @internal
+ * @phpstan-type Answer array{count: int, visible?: mixed, value?: mixed, wait?: mixed, x?: mixed, y?: mixed, blocked?: mixed, error?: mixed, input?: mixed, checked?: mixed, radio?: mixed, indeterminate?: mixed, disabled?: mixed, editable?: mixed, focused?: mixed, invalid?: mixed, out?: mixed, failed?: mixed, enter?: mixed, any?: mixed}
  */
 final class Locator
 {
@@ -76,6 +77,7 @@ final class Locator
      * @param  string  $selector  a selector of Playwright, with its engines and `>>`
      * @param  self|null  $scope  the locator whose elements hold the elements of this one
      * @param  list<string>  $guesses  the selectors that each call tries before the selector
+     * @param  string|null  $object  the handle of an `Element`, which each call uses in place of a match; the selector only names it
      */
     public function __construct(
         private readonly Page $page,
@@ -83,24 +85,159 @@ final class Locator
         private readonly bool $strict = true,
         private readonly ?self $scope = null,
         private readonly array $guesses = [],
+        private readonly ?string $object = null,
     ) {}
 
-    /**
-     * The elements with the text inside the elements of this locator, as `getByText()` of a
-     * locator of Playwright: a strict locator.
-     */
-    public function getByText(string $text): self
+    /** The elements of the selector inside the elements of this locator: a strict locator. */
+    public function locator(string $selector): self
     {
-        return new self($this->page, Selector::getByTextSelector($text, false), scope: $this);
+        return new self($this->page, $selector, scope: $this);
+    }
+
+    public function getByText(string $text, bool $exact = false): self
+    {
+        return $this->locator(Selector::getByTextSelector($text, $exact));
+    }
+
+    /** @param  array<string, string|bool>  $params */
+    public function getByRole(string $role, array $params = []): self
+    {
+        return $this->locator(Selector::getByRoleSelector($role, $params));
+    }
+
+    public function getByTestId(string $testId): self
+    {
+        return $this->locator(Selector::getByTestIdSelector('data-testid', $testId));
+    }
+
+    public function getByAltText(string $text, bool $exact = false): self
+    {
+        return $this->locator(Selector::getByAltTextSelector($text, $exact));
+    }
+
+    public function getByLabel(string $text, bool $exact = false): self
+    {
+        return $this->locator(Selector::getByLabelSelector($text, $exact));
+    }
+
+    public function getByPlaceholder(string $text, bool $exact = false): self
+    {
+        return $this->locator(Selector::getByPlaceholderSelector($text, $exact));
+    }
+
+    public function getByTitle(string $text, bool $exact = false): self
+    {
+        return $this->locator(Selector::getByTitleSelector($text, $exact));
+    }
+
+    public function first(): self
+    {
+        return $this->nth(0);
+    }
+
+    public function last(): self
+    {
+        return $this->nth(-1);
+    }
+
+    /** @param  int  $index  from 0; -1 is the last element */
+    public function nth(int $index): self
+    {
+        return $this->locator('nth='.$index);
+    }
+
+    /** @return list<self> */
+    public function all(): array
+    {
+        $locators = [];
+
+        for ($index = 0, $count = $this->count(); $index < $count; $index++) {
+            $locators[] = $this->nth($index);
+        }
+
+        return $locators;
     }
 
     /**
-     * This locator with the selector or the strictness of the options of a click, as 5.3.0 lays the
-     * options over the parameters of the locator.
+     * The elements that meet each option: `hasText`, `hasNotText`, `has` and `hasNot`. As in 5.3.0,
+     * a string is a selector for the elements inside, as in `locator()`.
+     *
+     * @param  string|array<string, mixed>  $options
+     */
+    public function filter(string|array $options = []): self
+    {
+        if (is_string($options)) {
+            return $this->locator($options);
+        }
+
+        $locator = $this->with(null, true);
+
+        foreach (['hasText' => 'internal:has-text', 'hasNotText' => 'internal:has-not-text'] as $option => $engine) {
+            $text = $options[$option] ?? null;
+
+            if (is_string($text)) {
+                $locator = $locator->locator($engine.'='.Selector::escapeForTextSelector($text));
+            }
+        }
+
+        foreach (['has' => 'internal:has', 'hasNot' => 'internal:has-not'] as $option => $engine) {
+            $inner = $options[$option] ?? null;
+
+            if ($inner instanceof self) {
+                $locator = $locator->combined($engine, $inner->name());
+            }
+        }
+
+        return $locator;
+    }
+
+    /** The elements that hold an element of the selector. */
+    public function filterBySelector(string $selector): self
+    {
+        return $this->combined('internal:has', $selector);
+    }
+
+    /** The elements that both locators match. */
+    public function and(self $locator): self
+    {
+        return $this->combined('internal:and', $locator->name());
+    }
+
+    /** The elements that one of the locators matches, in the order of the document. */
+    public function or(self $locator): self
+    {
+        return $this->combined('internal:or', $locator->name());
+    }
+
+    /**
+     * As in 5.3.0, the `iframe` of the selector, or the visible `iframe` in its element, once it is
+     * there: searched in the whole page, and the element, not the document in it.
+     */
+    public function frameLocator(string $selector): self
+    {
+        $locator = new self($this->page, $selector, $this->strict);
+
+        if ($locator->innerFrame() instanceof Frame) {
+            return $locator;
+        }
+
+        $iframe = $locator->locator('iframe');
+        $iframe->innerFrame(visible: true);
+
+        return $iframe;
+    }
+
+    /**
+     * This locator with the selector or the strictness of the options of a call, as 5.3.0 lays the
+     * options over the parameters of the locator: the selector is the whole one.
      */
     public function with(?string $selector, ?bool $strict): self
     {
-        return $selector === null && $strict === null ? $this : new self($this->page, $selector ?? $this->selector, $strict ?? $this->strict, $this->scope, $selector === null ? $this->guesses : []);
+        $strict ??= $this->strict;
+
+        return $selector === null
+            ? new self($this->page, $this->selector, $strict, $this->scope, $this->guesses)
+            : new self($this->page, $selector, $strict);
     }
 
     /**
@@ -112,17 +249,41 @@ final class Locator
         return new self($this->page, $this->selector, $this->strict, $this->scope, array_values($guesses));
     }
 
+    /** The selector of this locator, with those of its scopes before it. */
+    public function selector(): string
+    {
+        return $this->name();
+    }
+
+    /** The guid of the frame that this locator searches in. */
+    public function page(): string
+    {
+        return 'frame@'.$this->page->frame()->id();
+    }
+
     public function count(): int
     {
         // As `queryCount()` of Playwright: a frame on the way may match more than one `iframe`.
         return $this->page->trace('Frame', 'queryCount', ['selector' => $this->name()], fn (): int => $this->query('count', strict: false)['count']);
     }
 
+    /** The frame in the element, with its `guid`, at once; null for an element that is no `iframe`. */
+    public function contentFrame(): ?object
+    {
+        return $this->element()->contentFrame();
+    }
+
+    /** The frame that holds the element, with its `guid`, at once. */
+    public function ownerFrame(): ?object
+    {
+        return $this->element()->ownerFrame();
+    }
+
     /**
-     * The frame of the element, as `contentFrame()` of an element of Playwright: null for an element
-     * without one. The wait for the element is as `waitFor()`: until it is attached, or visible.
+     * The frame in the element, or null for an element without one, once the element is attached,
+     * or visible.
      */
-    public function contentFrame(bool $visible = false): ?Frame
+    public function innerFrame(bool $visible = false): ?Frame
     {
         $this->act($visible ? 'Finding the visible iframe' : 'Finding the frame of', 'owners', then: function (array $answer) use ($visible): bool {
             if ($visible && (is_array($answer['visible'] ?? null) ? $answer['visible'][0] ?? null : null) !== true) {
@@ -135,6 +296,99 @@ final class Locator
         });
 
         return $this->owners($this->frame(), 1)[0] ?? null;
+    }
+
+    /** The element at once, without a wait; null without a match. */
+    public function elementHandle(): ?Element
+    {
+        return $this->read('querySelector', [], function (): ?Element {
+            $count = $this->query('owners')['count'];
+
+            return $count > 0 && $this->matched($count) ? $this->handles(1)[0] : null;
+        });
+    }
+
+    /**
+     * Each element at once, in the order of the engine, without a strict check.
+     *
+     * @return list<Element>
+     */
+    public function elementHandles(): array
+    {
+        return $this->page->trace('Frame', 'querySelectorAll', ['selector' => $this->name()], fn (): array => $this->handles($this->query('owners', strict: false)['count']));
+    }
+
+    /**
+     * Waits for the option `state`, `visible` by default; without a match, `detached` and `hidden`
+     * hold. As in 5.3.0, the options `selector` and `strict` replace those of the locator.
+     *
+     * @param  array<string, mixed>|null  $options  `selector`, `state`, `strict` and `timeout`
+     */
+    public function waitFor(?array $options = null): void
+    {
+        $options ??= [];
+        $selector = Validator::optional($options, 'selector', '', Validator::string(...));
+        $strict = Validator::optional($options, 'strict', '', Validator::boolean(...));
+        $state = Validator::optional($options, 'state', '', static fn (mixed $value, string $path): string => Validator::enum($value, $path, ['attached', 'detached', 'visible', 'hidden'])) ?? 'visible';
+        $locator = $this->with($selector, $strict);
+        $what = sprintf('The state `%s` of', $state);
+
+        $locator->read('waitForSelector', ['state' => $state], fn () => $locator->within(Validator::timeout($options), $what, fn () => $locator->until($what, function () use ($locator, $state): bool {
+            $answer = $locator->query('first visible');
+
+            if (! $locator->matched($answer['count'])) {
+                return in_array($state, ['detached', 'hidden'], true);
+            }
+
+            $visible = ($answer['visible'] ?? false) === true;
+            $locator->reason = match ($state) {
+                'detached' => 'the element is attached',
+                'hidden' => 'the element is visible',
+                default => 'the element is not visible',
+            };
+
+            return $state === 'attached' || ($state !== 'detached' && $visible === ($state === 'visible'));
+        }, null)));
+    }
+
+    /**
+     * Waits until the element is in the state. An element that is not there fails at once; one that
+     * the page removes during the wait is `hidden`.
+     *
+     * @param  string  $state  `visible`, `hidden`, `stable`, `enabled`, `disabled` or `editable`
+     * @param  array<string, mixed>|null  $options  `timeout`
+     */
+    public function waitForElementState(string $state, ?array $options = null): void
+    {
+        $this->element()->waitForElementState($state, $options);
+    }
+
+    /**
+     * As `waitForElementState()`.
+     *
+     * @param  array<string, mixed>|null  $options  `timeout`
+     */
+    public function waitForState(string $state = 'visible', ?array $options = null): void
+    {
+        $this->waitForElementState($state, $options);
+    }
+
+    /**
+     * Runs the call with the timeout of its options: as in Playwright, 0 is none and one below 0
+     * runs out at once; null is the timeout of `Playwright`.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $call
+     * @return T
+     */
+    public function within(?int $timeout, string $what, Closure $call): mixed
+    {
+        return match (true) {
+            $timeout === null => $call(),
+            $timeout < 0 => throw TimeoutException::waiting(sprintf('%s `%s`', $what, $this->name()), $this->page->url(), $timeout),
+            default => Defaults::usingCallTimeout($timeout, $call),
+        };
     }
 
     /** Whether one of the elements is visible: a box of some size, and visible by its style. */
@@ -156,6 +410,12 @@ final class Locator
         });
     }
 
+    /** As `isHidden()` of Playwright, the opposite of `isVisible()`: no match is hidden. */
+    public function isHidden(): bool
+    {
+        return $this->read('isHidden', [], fn (): bool => ! $this->isVisible());
+    }
+
     public function getAttribute(string $name): ?string
     {
         $value = $this->read('getAttribute', ['name' => $name], fn (): mixed => $this->act('Reading the attribute '.$name.' of', 'attribute', $name)['value'] ?? null);
@@ -172,6 +432,37 @@ final class Locator
         $value = $this->read('textContent', [], fn (): mixed => $this->act('Reading the text of', 'text')['value'] ?? null);
 
         return is_string($value) ? $value : null;
+    }
+
+    /**
+     * The `textContent` of each element, at once.
+     *
+     * @return list<string>
+     */
+    public function allTextContents(): array
+    {
+        return $this->texts('textContent', 'all texts');
+    }
+
+    /**
+     * As `locator.innerText()` of Playwright: the text of the element as the page shows it, once the
+     * element is in the page.
+     */
+    public function innerText(): string
+    {
+        $value = $this->read('innerText', [], fn (): mixed => $this->act('Reading the text of', 'inner text')['value'] ?? null);
+
+        return is_string($value) ? $value : '';
+    }
+
+    /**
+     * The `innerText` of each element, at once.
+     *
+     * @return list<string>
+     */
+    public function allInnerTexts(): array
+    {
+        return $this->texts('innerText', 'all inner texts');
     }
 
     /**
@@ -236,6 +527,15 @@ final class Locator
     }
 
     /**
+     * Whether the element, or the field of its label, is enabled and not read-only, once the element
+     * is in the page; an element that takes no text is not editable.
+     */
+    public function isEditable(): bool
+    {
+        return $this->read('isEditable', [], fn (): bool => ($this->act('Reading the editable state of', 'editable')['editable'] ?? null) === true);
+    }
+
+    /**
      * Whether one of the elements has the focus of its document or shadow root, at once and
      * without a strict check, as `evaluateAll()` reads it in pest-plugin-browser.
      */
@@ -247,91 +547,131 @@ final class Locator
     }
 
     /**
-     * As `locator.click()` of Playwright: waits until the element is visible, enabled, stable and in
-     * front at its point, then clicks there with the options. A click whose first event reached
-     * another element, as the page moved in between, was stopped in the page and is tried again.
+     * As `locator.evaluateAll()` of Playwright: calls the function with the list of the elements,
+     * also an empty one, and with the argument, where the page runs and at once.
      */
-    public function click(ClickOptions $options = new ClickOptions): void
+    public function evaluateAll(string $pageFunction, mixed $arg = null): mixed
     {
-        $click = function () use ($options): void {
-            // As `dom.ts`: without `noWaitAfter`, the click waits for a navigation that it starts.
-            $this->pointAt('The click on', ['action' => 'click', ...$options->point()], function (float $x, float $y) use ($options): void {
-                $keyboard = $this->page->keyboard();
-                $restore = $options->modifiers === null ? null : $keyboard->ensureModifiers($options->modifiers);
-                $this->page->mouse()->click($x, $y, $options->button, $options->clickCount, $options->delay, $options->steps);
+        $literal = JavaScriptSerializer::literal($arg);
 
-                if ($restore !== null) {
-                    $keyboard->ensureModifiers($restore);
-                }
-            }, waitAfter: ! $options->noWaitAfter);
-        };
+        return $this->read('evalOnSelectorAll', ['expression' => $pageFunction, 'arg' => $literal], function () use ($pageFunction, $literal): mixed {
+            $function = '(elements) => '.Script::evaluation($pageFunction, 'elements, '.$literal, sprintf(Script::SERIALIZE, 'value'));
+            $answer = $this->query('evaluate', $function, strict: false);
 
-        $this->page->action('Frame', 'click', $this->params($options->params()), function () use ($click, $options): void {
-            if ($options->timeout === null) {
-                $click();
+            // As Playwright: without the frame of the selector, the function gets no elements.
+            return Script::value($answer['value'] ?? $this->engine($this->page->frame(), [[], 'evaluate', $function, false, true], false)['value'] ?? null, $this->page->url());
+        }, strict: false);
+    }
 
-                return;
-            }
+    /**
+     * Waits until the element is visible, enabled, stable and in front at its point, then clicks
+     * there. A click whose first event reached another element, as the page moved in between, was
+     * stopped in the page and is tried again.
+     *
+     * @param  array<string, mixed>|null  $options
+     */
+    public function click(?array $options = null): void
+    {
+        $click = ClickOptions::from($options ?? []);
 
-            // As in Playwright, a timeout of 0 is none, and one below 0 runs out at once.
-            if ($options->timeout < 0) {
-                throw TimeoutException::waiting(sprintf('The click on `%s`', $this->name()), $this->page->url(), $options->timeout);
-            }
+        // As `dom.ts`: without `noWaitAfter`, the click waits for a navigation that it starts.
+        $this->perform('click', 'The click on', $click, static fn (self $locator) => $locator->clickAt('The click on', $click, $click->clickCount, ! $click->noWaitAfter));
+    }
 
-            Defaults::usingCallTimeout($options->timeout, $click);
-        });
+    /**
+     * Clicks twice as `click()`, with the options of `dblclick()` of Playwright, which has no
+     * `clickCount` and does not wait for a navigation.
+     *
+     * @param  array<string, mixed>|null  $options
+     */
+    public function dblclick(?array $options = null): void
+    {
+        $click = $this->only($options, 'selector', 'strict', 'force', 'scroll', 'modifiers', 'position', 'delay', 'button', 'trial', 'steps');
+
+        $this->perform('dblclick', 'The double click on', $click, static fn (self $locator) => $locator->clickAt('The double click on', $click, 2, null));
+    }
+
+    /**
+     * Taps the element with the checks of `click()`. An element that is not there fails at once.
+     *
+     * @param  array<string, mixed>|null  $options  as `Element::tap()`
+     */
+    public function tap(?array $options = null): void
+    {
+        $this->element()->tap($options);
     }
 
     /**
      * Waits until the element is visible, stable and in front at its centre, then moves the mouse
      * there, as `locator.hover()` of Playwright: it need not be enabled.
+     *
+     * @param  array<string, mixed>|null  $options
      */
-    public function hover(): void
+    public function hover(?array $options = null): void
     {
-        $this->page->action('Frame', 'hover', $this->params(), fn () => $this->pointAt('The hover over', ['action' => 'hover'], function (float $x, float $y): void {
-            $this->page->mouse()->move($x, $y);
+        $hover = $this->only($options, 'selector', 'strict', 'force', 'scroll', 'modifiers', 'position', 'trial');
+
+        $this->perform('hover', 'The hover over', $hover, static fn (self $locator) => $locator->pointAt('The hover over', ['action' => 'hover', ...$hover->point()], static function (float $x, float $y) use ($locator, $hover): void {
+            $locator->page->keyboard()->withModifiers($hover->modifiers, static fn () => $locator->page->mouse()->move($x, $y));
         }));
     }
 
     /**
-     * Drags the element onto the target, as `dragAndDrop()` of Playwright: with the checks of
-     * `hover()`, the mouse goes down on the element, then moves to the target and goes up there.
-     * A drag of HTML becomes drag events. One timeout covers both steps.
+     * With the checks of `hover()`, the mouse goes down on the element, then moves to the target in
+     * the `steps` and goes up there. A drag of HTML becomes drag events. One timeout covers both.
+     *
+     * @param  array<string, mixed>|null  $options  with `sourcePosition` and `targetPosition`
      */
-    public function dragTo(self $target): void
+    public function dragTo(self $target, ?array $options = null): void
     {
-        $this->page->action('Frame', 'dragAndDrop', ['source' => $this->name(), 'target' => $target->name(), 'strict' => $this->strict], function () use ($target): void {
-            $deadline = hrtime(true) + Defaults::callTimeout() * 1_000_000;
-            $mouse = $this->page->mouse();
+        $drag = $this->only($options, 'strict', 'force', 'scroll', 'trial', 'steps');
+        $from = Validator::optional($options ?? [], 'sourcePosition', '', Validator::point(...));
+        $to = Validator::optional($options ?? [], 'targetPosition', '', Validator::point(...));
+        // As in 5.3.0, the strictness of the call is the one of both locators.
+        $source = $this->with(null, $drag->strict);
+        $target = $target->with(null, $source->strict);
+        $params = [
+            'source' => $source->name(),
+            'target' => $target->name(),
+            'strict' => $source->strict,
+            ...$drag->params(),
+            ...array_filter(['sourcePosition' => $from, 'targetPosition' => $to]),
+        ];
 
-            $this->pointAt('The drag of', ['action' => 'drag'], static function (float $x, float $y) use ($mouse): void {
-                $mouse->move($x, $y);
-                $mouse->down();
-            }, $deadline);
+        $this->page->action('Frame', 'dragAndDrop', $params, static function () use ($source, $target, $drag, $from, $to): void {
+            $source->within($drag->timeout, 'The drag of', static function () use ($source, $target, $drag, $from, $to): void {
+                $deadline = hrtime(true) + Defaults::callTimeout() * 1_000_000;
+                $mouse = $source->page->mouse();
 
-            // As Playwright: a target that fails leaves the button down.
-            $target->pointAt('The drop onto', ['action' => 'drop'], static function (float $x, float $y) use ($mouse): void {
-                $mouse->move($x, $y);
-                $mouse->up();
-            }, $deadline);
+                $source->pointAt('The drag of', [...$drag->point(), 'action' => 'drag', 'position' => $from], static function (float $x, float $y) use ($mouse): void {
+                    $mouse->move($x, $y);
+                    $mouse->down();
+                }, $deadline);
+
+                // As Playwright: a target that fails leaves the button down.
+                $target->pointAt('The drop onto', [...$drag->point(), 'action' => 'drop', 'position' => $to], static function (float $x, float $y) use ($mouse, $drag): void {
+                    $mouse->move($x, $y, $drag->steps ?? 1);
+                    $mouse->up();
+                }, $deadline);
+            });
         });
     }
 
     /**
-     * As `locator.fill()` of Playwright. The field is the element or the field of its label: the
-     * element must be visible, the field enabled and not read-only. An input of the type `date`,
-     * `time`, `datetime-local`, `month`, `week`, `color` or `range` gets the value at once; any
-     * other field gets it as inserted text.
+     * Fills the element, or the field of its label, once it can be edited; `force` skips the checks.
+     * An input such as `date`, `color` or `range` gets the value at once, any other field as text.
+     *
+     * @param  array<string, mixed>|null  $options
      */
-    public function fill(string $value): void
+    public function fill(string $value, ?array $options = null): void
     {
-        $this->page->action('Frame', 'fill', $this->params(['value' => $value]), fn () => $this->fillAs('The fill of', $value));
+        $this->fillAs('The fill of', $value, $this->only($options, 'selector', 'strict', 'force'));
     }
 
     /** As `locator.clear()` of Playwright, a fill with an empty value. */
     public function clear(): void
     {
-        $this->page->action('Frame', 'fill', $this->params(['value' => '']), fn () => $this->fillAs('The clear of', ''));
+        $this->fillAs('The clear of', '', new ClickOptions);
     }
 
     /**
@@ -365,23 +705,42 @@ final class Locator
         $this->page->action('Frame', 'uncheck', $this->params(), fn () => $this->setChecked('The uncheck of', false));
     }
 
+    /** As `locator.focus()` of Playwright, once the element is in the page. */
+    public function focus(): void
+    {
+        $this->page->action('Frame', 'focus', $this->params(), fn (): array => $this->act('The focus of', 'focus', true));
+    }
+
+    /**
+     * Selects the text of the element, or of the field of its label, once it is visible. An element
+     * that is not there fails at once.
+     */
+    public function selectText(): void
+    {
+        $this->element()->selectText();
+    }
+
     /**
      * As `locator.type()` of Playwright: focuses the element once it is in the page, then types the
      * text with the keyboard. One timeout covers the focus and every key.
+     *
+     * @param  array<string, mixed>|null  $options  with the milliseconds of `delay` at each key
      */
-    public function type(string $text, int $delay = 0): void
+    public function type(string $text, ?array $options = null): void
     {
-        $this->page->action('Frame', 'type', $this->params(['text' => $text, ...($delay > 0 ? ['delay' => $delay] : [])]), function () use ($text, $delay): void {
+        $type = $this->only($options, 'selector', 'strict', 'delay');
+
+        $this->perform('type', 'The typing into', $type, static function (self $locator) use ($text, $type): void {
             $timeout = Defaults::callTimeout();
             $deadline = hrtime(true) + $timeout * 1_000_000;
-            $waited = $this->input('The typing into', $deadline);
+            $waited = $locator->input('The typing into', $deadline);
 
-            $this->act('The typing into', 'focus', deadline: $deadline, log: ! $waited);
+            $locator->act('The typing into', 'focus', deadline: $deadline, log: ! $waited);
 
-            if (! $this->page->keyboard()->type($text, $delay, $deadline)) {
-                throw TimeoutException::waiting(sprintf('The typing into `%s`', $this->name()), $this->page->url(), $timeout);
+            if (! $locator->page->keyboard()->type($text, $type->delay, $deadline)) {
+                throw TimeoutException::waiting(sprintf('The typing into `%s`', $locator->name()), $locator->page->url(), $timeout);
             }
-        });
+        }, ['text' => $text]);
     }
 
     /**
@@ -415,37 +774,89 @@ final class Locator
     /**
      * As `locator.inputValue()` of Playwright: the value of the field, or of the field of its
      * label, once the element is in the page.
+     *
+     * @param  array<string, mixed>|null  $options
      */
-    public function inputValue(): string
+    public function inputValue(?array $options = null): string
     {
-        $value = $this->read('inputValue', [], fn (): mixed => $this->act('Reading the value of', 'input value')['value'] ?? null);
+        $read = $this->only($options, 'selector', 'strict');
+        $locator = $this->with($read->selector, $read->strict);
+        $value = $locator->read('inputValue', [], static fn (): mixed => $locator->within($read->timeout, 'Reading the value of', static fn (): mixed => $locator->act('Reading the value of', 'input value')['value'] ?? null));
 
         return is_string($value) ? $value : '';
     }
 
     /**
-     * Focuses the element and presses the key, with the modifiers before a `+`, as
-     * `locator.press()` of Playwright. Then it waits for the commit of a navigation that the press
+     * Focuses the element and presses the key, with the modifiers before a `+`, as `press()` of
+     * Playwright. Without `noWaitAfter`, it waits for the commit of a navigation that the press
      * started. One timeout covers the focus, the key and the navigation.
+     *
+     * @param  array<string, mixed>|null  $options  with the milliseconds of `delay` between the down and the up of the key
      */
-    public function press(string $key): void
+    public function press(string $key, ?array $options = null): void
     {
         // A name that is not a key fails before the wait.
         if (! Keyboard::knows($key)) {
             throw new InvalidArgumentException(sprintf("`%s` is not a key: keys() presses one key for each item of the array, such as keys('#name', ['Enter']); fill() and type() take a text.", $key));
         }
 
-        $this->page->action('Frame', 'press', $this->params(['key' => $key]), function () use ($key): void {
-            $what = 'The press of '.$key.' on';
+        $press = $this->only($options, 'selector', 'strict', 'delay', 'noWaitAfter');
+        $what = 'The press of '.$key.' on';
+
+        $this->perform('press', $what, $press, static function (self $locator) use ($key, $press, $what): void {
             $timeout = Defaults::callTimeout();
             $deadline = hrtime(true) + $timeout * 1_000_000;
-            $waited = $this->input($what, $deadline);
+            $waited = $locator->input($what, $deadline);
 
-            $this->page->frames()->waitForSignalsCreatedBy(true, $this->navigation($what), $deadline, $timeout, function () use ($what, $key, $deadline, $waited): void {
-                $this->act($what, 'focus', deadline: $deadline, log: ! $waited);
-                $this->page->keyboard()->press($key);
+            $locator->page->frames()->waitForSignalsCreatedBy(! $press->noWaitAfter, $locator->navigation($what), $deadline, $timeout, static function () use ($locator, $what, $key, $press, $deadline, $waited): void {
+                $locator->act($what, 'focus', deadline: $deadline, log: ! $waited);
+                $locator->page->keyboard()->press($key, $press->delay);
             });
-        });
+        }, ['key' => $key]);
+    }
+
+    /**
+     * Scrolls the element into view, once it is stable, unless it is in view. An element that is not
+     * there fails at once.
+     *
+     * @param  array<string, mixed>|null  $options  `timeout`
+     */
+    public function scrollIntoViewIfNeeded(?array $options = null): void
+    {
+        $this->element()->scrollIntoViewIfNeeded($options);
+    }
+
+    /**
+     * The border box in CSS pixels of the viewport of the page, at once and without a scroll; null
+     * without an element or a box.
+     *
+     * @return array{x: float, y: float, width: float, height: float}|null
+     */
+    public function boundingBox(): ?array
+    {
+        return $this->elementHandle()?->boundingBox();
+    }
+
+    /**
+     * A picture of the element, once it is visible and stable. An element that is not there fails at
+     * once.
+     *
+     * @param  array<string, mixed>|null  $options  as `Element::screenshot()`
+     * @return string the picture in base64
+     */
+    public function screenshot(?array $options = null): string
+    {
+        return $this->element()->screenshot($options);
+    }
+
+    /**
+     * Shows a box over each element with the selector under it, as `locator.highlight()` of
+     * Playwright, until a picture with masks. It ends with the document: Playwright draws it again
+     * each second, also in the next document and in a frame that comes later.
+     */
+    public function highlight(): void
+    {
+        $this->query('highlight', sprintf("locator('%s')", $this->name()), strict: false);
     }
 
     /**
@@ -456,17 +867,7 @@ final class Locator
      */
     public function box(): array
     {
-        $box = [0.0, 0.0, 0.0, 0.0];
-        // As Playwright, the scroll is part of the wait: an element that the page removes or hides
-        // meanwhile is waited for again.
-        $this->act('The screenshot of', 'screenshot', then: function () use (&$box): bool {
-            $scrolled = $this->frame()->scrollIntoView($this->isolated ? null : $this->source(false));
-            $this->reason = is_string($scrolled) ? $scrolled : null;
-            $box = is_array($scrolled) ? $scrolled : $box;
-
-            return is_array($scrolled);
-        });
-        [$x, $y, $width, $height] = $box;
+        [$x, $y, $width, $height] = $this->scrollIntoView('The screenshot of', 'screenshot');
         // The protocol has scrolled each frame around it already.
         $point = $this->frame()->pointOnPage($x, $y, 'screenshot', check: false, scroll: false);
         assert(is_array($point));
@@ -474,10 +875,139 @@ final class Locator
         return [$point[0], $point[1], $width, $height];
     }
 
+    /**
+     * Scrolls the element into view, once the operation of the engine can act on it. As Playwright,
+     * the scroll is part of the wait: an element that the page hides meanwhile is waited for again.
+     *
+     * @return array{float, float, float, float} its box in the viewport of its frame: x, y, width and height
+     */
+    public function scrollIntoView(string $what, string $operation): array
+    {
+        $box = [0.0, 0.0, 0.0, 0.0];
+        $this->act($what, $operation, then: function () use (&$box): bool {
+            $scrolled = $this->frame()->scrollIntoView($this->isolated ? null : $this->source(false));
+            $this->reason = is_string($scrolled) ? $scrolled : null;
+            $box = is_array($scrolled) ? $scrolled : $box;
+
+            return is_array($scrolled);
+        });
+
+        return $box;
+    }
+
+    /** Covers each element with the color, as the option `mask` of a picture. */
+    public function mask(string $color): void
+    {
+        $this->query('mask', $color, strict: false);
+    }
+
     /** The frame where the last query found the element, or the frame of the page before one. */
     public function frame(): Frame
     {
         return $this->frame ?? $this->page->frame();
+    }
+
+    /**
+     * Waits until the operation can act on the element and `$then`, if given, takes its answer,
+     * and gives the answer. An error of the operation ends the wait with a `BrowserException`,
+     * which `AwaitableWebpage` repeats as pest-plugin-browser repeats each error of Playwright.
+     *
+     * @param  (Closure(Answer): bool)|null  $then  the step after an answer that can act, false to wait on
+     * @param  int|null  $deadline  of `hrtime(true)`, for an action with one timeout over more steps
+     * @param  bool  $log  false after a wait for the element of the same action, which logged it
+     * @return Answer
+     */
+    public function act(string $what, string $operation, mixed $argument = null, ?Closure $then = null, ?int $deadline = null, bool $log = true): array
+    {
+        $answer = ['count' => 0];
+
+        $this->until($what, function () use ($what, $operation, $argument, $then, &$answer): bool {
+            $answer = $this->query($operation, $argument);
+
+            if (! $this->matched($answer['count'])) {
+                return false;
+            }
+
+            if (is_string($answer['wait'] ?? null)) {
+                $this->reason = $answer['wait'];
+
+                return false;
+            }
+
+            if (is_string($answer['error'] ?? null)) {
+                throw $this->failed($what, $answer['error']);
+            }
+
+            return ! $then instanceof Closure || $then($answer);
+        }, $deadline, $log);
+
+        /** @var Answer $answer the answer of the check that ended the wait */
+        return $answer;
+    }
+
+    /**
+     * Waits for the point of the action, then sends its events there.
+     *
+     * @param  array{action: string, position?: array{x: float, y: float}|null, force?: bool, scroll?: bool, trial?: bool}  $point  the action and what its check skips
+     * @param  callable(float, float): void  $send
+     * @param  int|null  $deadline  of `hrtime(true)`, for an action with one timeout over more steps
+     * @param  bool|null  $waitAfter  as in `dom.ts`: true waits for a navigation that the events start, false for `noWaitAfter` ends the interceptor without a wait, null never waits
+     */
+    public function pointAt(string $what, array $point, callable $send, ?int $deadline = null, ?bool $waitAfter = null): void
+    {
+        $unanswered = null;
+        $timeout = Defaults::callTimeout();
+        $deadline ??= hrtime(true) + $timeout * 1_000_000;
+
+        $this->act($what, 'point', $point, function (array $answer) use ($what, $point, $send, $deadline, $timeout, $waitAfter, &$unanswered): bool {
+            $x = $answer['x'] ?? null;
+            $y = $answer['y'] ?? null;
+
+            if (! is_numeric($x) || ! is_numeric($y)) {
+                return false;
+            }
+
+            // As `_checkFrameIsHitTarget()` of Playwright: each `iframe` on the way must get the
+            // point in its parent.
+            $onPage = $this->frame()->pointOnPage((float) $x, (float) $y, $point['action'], ($point['force'] ?? false) !== true, ($point['scroll'] ?? true) !== false);
+
+            if (is_string($onPage)) {
+                $this->hit();
+                $this->reason = $onPage;
+
+                return false;
+            }
+
+            $this->page->input($this->object === null ? 'Frame' : 'ElementHandle', point: ['x' => $onPage[0], 'y' => $onPage[1]]);
+
+            try {
+                $blocked = $this->page->frames()->waitForSignalsCreatedBy($waitAfter === true, $this->navigation($what), $deadline, $timeout, fn (): mixed => $this->sendAt($onPage[0], $onPage[1], $send, $waitAfter !== false));
+            } catch (TimeoutException $timeoutException) {
+                // The events got no answer, or their navigation no commit: the wait ends, and the
+                // call is named after it, without the reason of an earlier attempt.
+                $unanswered = $timeoutException;
+
+                return true;
+            }
+
+            if (is_string($blocked)) {
+                $this->reason = $blocked;
+
+                return false;
+            }
+
+            return true;
+        }, $deadline);
+
+        if ($unanswered instanceof TimeoutException) {
+            throw $unanswered;
+        }
+    }
+
+    /** This locator with an engine that takes a whole selector, as JSON like in Playwright. */
+    private function combined(string $engine, string $selector): self
+    {
+        return $this->locator($engine.'='.json_encode($selector, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
     }
 
     /**
@@ -506,6 +1036,65 @@ final class Locator
         return $this->page->trace('Frame', $method, $this->params($params, $strict), $read);
     }
 
+    /** As 5.3.0, which finds the element of an action on a handle at once, or fails. */
+    private function element(): Element
+    {
+        return $this->elementHandle() ?? throw new RuntimeException('Element not found');
+    }
+
+    /**
+     * One text of each element, which 5.3.0 reads one after the other.
+     *
+     * @return list<string>
+     */
+    private function texts(string $method, string $operation): array
+    {
+        return $this->read($method, [], function () use ($operation): array {
+            $answer = $this->query($operation, strict: false);
+
+            if (is_string($answer['error'] ?? null)) {
+                throw $this->failed('Reading the text of', $answer['error']);
+            }
+
+            return array_values(array_filter(is_array($answer['value'] ?? null) ? $answer['value'] : [], is_string(...)));
+        }, strict: false);
+    }
+
+    /**
+     * The options with these keys and `timeout`; the call drops any other, as the validator of
+     * Playwright.
+     *
+     * @param  array<string, mixed>|null  $options
+     */
+    private function only(?array $options, string ...$keys): ClickOptions
+    {
+        return ClickOptions::from(array_intersect_key($options ?? [], array_flip([...$keys, 'timeout'])));
+    }
+
+    /**
+     * Runs the action of `Frame` within the timeout of its options, on the locator with their
+     * selector and strictness.
+     *
+     * @param  Closure(self): void  $action
+     * @param  array<string, mixed>  $params  of the call, beside the options
+     */
+    private function perform(string $method, string $what, ClickOptions $options, Closure $action, array $params = []): void
+    {
+        $locator = $this->with($options->selector, $options->strict);
+
+        $this->page->action('Frame', $method, $locator->params([...$params, ...$options->params()]), static function () use ($locator, $options, $what, $action): void {
+            $locator->within($options->timeout, $what, static fn () => $action($locator));
+        });
+    }
+
+    /** The clicks at the point of the options; see `pointAt()`. */
+    private function clickAt(string $what, ClickOptions $options, int $clickCount, ?bool $waitAfter): void
+    {
+        $this->pointAt($what, ['action' => 'click', ...$options->point()], function (float $x, float $y) use ($options, $clickCount): void {
+            $this->page->keyboard()->withModifiers($options->modifiers, fn () => $this->page->mouse()->click($x, $y, $options->button, $clickCount, $options->delay, $options->steps));
+        }, waitAfter: $waitAfter);
+    }
+
     /** The function of the engine for the isolated world, or for the world where the page runs. */
     private function source(bool $isolated): string
     {
@@ -515,21 +1104,23 @@ final class Locator
     }
 
     /** The fill of `fill()`, named as the action that calls it. */
-    private function fillAs(string $what, string $value): void
+    private function fillAs(string $what, string $value, ClickOptions $options): void
     {
-        $deadline = hrtime(true) + Defaults::callTimeout() * 1_000_000;
-        $waited = $this->input($what, $deadline);
-        $answer = $this->act($what, 'fill', $value, deadline: $deadline, log: ! $waited);
+        $this->perform('fill', $what, $options, static function (self $locator) use ($what, $value, $options): void {
+            $deadline = hrtime(true) + Defaults::callTimeout() * 1_000_000;
+            $waited = $locator->input($what, $deadline);
+            $answer = $locator->act($what, 'fill', ['value' => $value, 'force' => $options->force], deadline: $deadline, log: ! $waited);
 
-        if (($answer['input'] ?? false) !== true) {
-            return;
-        }
+            if (($answer['input'] ?? false) !== true) {
+                return;
+            }
 
-        if ($value === '') {
-            $this->page->keyboard()->press('Delete');
-        } else {
-            $this->page->keyboard()->insertText($value);
-        }
+            if ($value === '') {
+                $locator->page->keyboard()->press('Delete');
+            } else {
+                $locator->page->keyboard()->insertText($value);
+            }
+        }, ['value' => $value]);
     }
 
     /**
@@ -543,7 +1134,7 @@ final class Locator
      */
     private function input(string $what, int $deadline): bool
     {
-        $waited = $this->page->context()->tracing() instanceof Tracing;
+        $waited = $this->page->context()->tracing()->path() !== null;
 
         if ($waited) {
             $this->act($what, 'target', deadline: $deadline);
@@ -579,44 +1170,6 @@ final class Locator
         }
     }
 
-    /**
-     * Waits until the operation can act on the element and `$then`, if given, takes its answer,
-     * and gives the answer. An error of the operation ends the wait with a `BrowserException`,
-     * which `AwaitableWebpage` repeats as pest-plugin-browser repeats each error of Playwright.
-     *
-     * @param  (Closure(Answer): bool)|null  $then  the step after an answer that can act, false to wait on
-     * @param  int|null  $deadline  of `hrtime(true)`, for an action with one timeout over more steps
-     * @param  bool  $log  false after a wait for the element of the same action, which logged it
-     * @return Answer
-     */
-    private function act(string $what, string $operation, mixed $argument = null, ?Closure $then = null, ?int $deadline = null, bool $log = true): array
-    {
-        $answer = ['count' => 0];
-
-        $this->until($what, function () use ($what, $operation, $argument, $then, &$answer): bool {
-            $answer = $this->query($operation, $argument);
-
-            if (! $this->matched($answer['count'])) {
-                return false;
-            }
-
-            if (is_string($answer['wait'] ?? null)) {
-                $this->reason = $answer['wait'];
-
-                return false;
-            }
-
-            if (is_string($answer['error'] ?? null)) {
-                throw $this->failed($what, $answer['error']);
-            }
-
-            return ! $then instanceof Closure || $then($answer);
-        }, $deadline, $log);
-
-        /** @var Answer $answer the answer of the check that ended the wait */
-        return $answer;
-    }
-
     private function failed(string $what, string $reason): BrowserException
     {
         return new BrowserException(sprintf('%s `%s` on %s failed: %s.', $what, $this->name(), $this->page->url(), $reason));
@@ -626,65 +1179,6 @@ final class Locator
     private function navigation(string $what): string
     {
         return sprintf('The commit of the navigation that %s `%s` started', lcfirst($what), $this->name());
-    }
-
-    /**
-     * Waits for the point of the action, then sends its events there.
-     *
-     * @param  array{action: string, position?: array{x: float, y: float}|null, force?: bool, scroll?: bool, trial?: bool}  $point  the action and what its check skips
-     * @param  callable(float, float): void  $send
-     * @param  int|null  $deadline  of `hrtime(true)`, for an action with one timeout over more steps
-     * @param  bool|null  $waitAfter  as in `dom.ts`: true waits for a navigation that the events start, false for `noWaitAfter` ends the interceptor without a wait, null never waits
-     */
-    private function pointAt(string $what, array $point, callable $send, ?int $deadline = null, ?bool $waitAfter = null): void
-    {
-        $unanswered = null;
-        $timeout = Defaults::callTimeout();
-        $deadline ??= hrtime(true) + $timeout * 1_000_000;
-
-        $this->act($what, 'point', $point, function (array $answer) use ($what, $point, $send, $deadline, $timeout, $waitAfter, &$unanswered): bool {
-            $x = $answer['x'] ?? null;
-            $y = $answer['y'] ?? null;
-
-            if (! is_numeric($x) || ! is_numeric($y)) {
-                return false;
-            }
-
-            // As `_checkFrameIsHitTarget()` of Playwright: each `iframe` on the way must get the
-            // point in its parent.
-            $onPage = $this->frame()->pointOnPage((float) $x, (float) $y, $point['action'], ($point['force'] ?? false) !== true, ($point['scroll'] ?? true) !== false);
-
-            if (is_string($onPage)) {
-                $this->hit();
-                $this->reason = $onPage;
-
-                return false;
-            }
-
-            $this->page->input('Frame', point: ['x' => $onPage[0], 'y' => $onPage[1]]);
-
-            try {
-                $blocked = $this->page->frames()->waitForSignalsCreatedBy($waitAfter === true, $this->navigation($what), $deadline, $timeout, fn (): mixed => $this->sendAt($onPage[0], $onPage[1], $send, $waitAfter !== false));
-            } catch (TimeoutException $timeoutException) {
-                // The events got no answer, or their navigation no commit: the wait ends, and the
-                // call is named after it, without the reason of an earlier attempt.
-                $unanswered = $timeoutException;
-
-                return true;
-            }
-
-            if (is_string($blocked)) {
-                $this->reason = $blocked;
-
-                return false;
-            }
-
-            return true;
-        }, $deadline);
-
-        if ($unanswered instanceof TimeoutException) {
-            throw $unanswered;
-        }
     }
 
     /**
@@ -750,11 +1244,11 @@ final class Locator
 
     /**
      * The text of the selector of `getByText()` for a whole text, or null for any other selector,
-     * also one with a part after `>>`.
+     * also one inside another locator or with a part after `>>`.
      */
     private function wholeText(): ?string
     {
-        if (! str_starts_with($this->selector, 'internal:text="') || ! str_ends_with($this->selector, '"s')) {
+        if ($this->scope instanceof self || ! str_starts_with($this->selector, 'internal:text="') || ! str_ends_with($this->selector, '"s')) {
             return null;
         }
 
@@ -788,7 +1282,7 @@ final class Locator
      */
     private function until(string $what, callable $done, ?int $deadline, bool $log = true): void
     {
-        if ($log) {
+        if ($log && $this->object === null) {
             $this->page->log(sprintf('waiting for locator(%s)', $this->name()));
         }
 
@@ -821,7 +1315,7 @@ final class Locator
      */
     private function query(string $operation, mixed $argument = null, bool $strict = true): array
     {
-        return $this->ask($this->page->frame(), $this->chain(), true, $operation, $argument, $strict && $this->strict);
+        return $this->ask($this->page->frame(), $this->object === null ? $this->chain() : [], true, $operation, $argument, $strict && $this->strict);
     }
 
     /**
@@ -835,7 +1329,8 @@ final class Locator
      */
     private function ask(Frame $frame, array $chain, bool $visible, string $operation, mixed $argument, bool $strict): array
     {
-        $answer = $this->engine($frame, [$chain, $operation, $argument, $strict, $visible]);
+        // A function of the test runs where the page runs.
+        $answer = $this->engine($frame, [$chain, $operation, $argument, $strict, $visible], $operation === 'evaluate' ? false : null);
         $this->frame = $frame;
         $shown = static fn (int $index): bool => $visible && (is_array($answer['visible'] ?? null) ? $answer['visible'][$index] ?? null : null) === true;
 
@@ -941,7 +1436,9 @@ final class Locator
         $engines = $this->page->context()->options()['selectorEngines'] ?? [];
         $chain = json_encode([$arguments[0] ?? null, $engines], JSON_THROW_ON_ERROR);
         $isolated ??= ! isset(self::$mainWorld[$chain]);
-        $answer = $frame->call($this->source($isolated), [...$arguments, $engines, $isolated], $isolated);
+        $answer = $this->object === null
+            ? $frame->call($this->source($isolated), [...$arguments, $engines, $isolated], $isolated)
+            : $frame->callWithElement($this->object, $this->source(true), [...$arguments, $engines, true]);
 
         if (is_array($answer) && ($answer['main'] ?? null) === true) {
             self::$mainWorld[$chain] = true;
@@ -979,6 +1476,18 @@ final class Locator
     private function owners(Frame $frame, int $count): array
     {
         return $frame->contentFrames($count, $this->isolated ? null : $this->source(false));
+    }
+
+    /**
+     * The first elements that the last answer kept.
+     *
+     * @return list<Element>
+     */
+    private function handles(int $count): array
+    {
+        $page = $this->page->inFrame($this->frame());
+
+        return array_map(fn (string $object): Element => new Element($page, $object, $this->name()), $this->frame()->elements($count, $this->isolated ? null : $this->source(false)));
     }
 
     /**

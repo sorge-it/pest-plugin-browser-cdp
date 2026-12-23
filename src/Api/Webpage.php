@@ -5,13 +5,12 @@ declare(strict_types=1);
 namespace SorgeIt\PestPluginBrowserCdp\Api;
 
 use BadMethodCallException;
+use Deprecated;
 use InvalidArgumentException;
 use Pest\Support\Shell;
-use Pest\TestSuite;
 use PHPUnit\Framework\ExpectationFailedException;
 use RuntimeException;
 use SorgeIt\PestPluginBrowserCdp\Enums\AccessibilityIssueLevel;
-use SorgeIt\PestPluginBrowserCdp\Playwright\ClickOptions;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Frame;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Locator;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Page;
@@ -219,9 +218,7 @@ final readonly class Webpage
      */
     public function click(string $text, ?array $options = null): self
     {
-        $options = ClickOptions::from($options ?? []);
-
-        $this->guessLocator($text)->with($options->selector, $options->strict)->click($options);
+        $this->guessLocator($text)->click($options);
 
         return $this;
     }
@@ -229,7 +226,7 @@ final readonly class Webpage
     /** Clicks the element with the right button, so the page gets `contextmenu`. */
     public function rightClick(string $text): self
     {
-        $this->guessLocator($text)->click(new ClickOptions(button: 'right'));
+        $this->guessLocator($text)->click(['button' => 'right']);
 
         return $this;
     }
@@ -289,8 +286,7 @@ final readonly class Webpage
      */
     public function withinFrame(string $selector, callable $callback): self
     {
-        $locator = $this->guessLocator($selector)->with($selector, null);
-        $frame = $locator->contentFrame() ?? $locator->with($selector.' >> iframe', null)->contentFrame(visible: true);
+        $frame = $this->guessLocator($selector)->frameLocator($selector)->innerFrame();
 
         expect($frame)->not->toBeNull(sprintf('Expected to find iframe on the page initially with the url [%s] using the selector [%s], but it was not found.', $this->initialUrl, $selector));
         assert($frame instanceof Frame);
@@ -323,7 +319,7 @@ final readonly class Webpage
         // As in pest-plugin-browser: the one timeout of the focus and the keys grows by the delay of
         // each character, so the typing does not run out of it midway.
         Playwright::usingTimeout(Playwright::timeout() + $delay * mb_strlen($value), function () use ($field, $value, $delay): void {
-            $this->guessLocator($field)->type($value, $delay);
+            $this->guessLocator($field)->type($value, ['delay' => $delay]);
         });
 
         return $this;
@@ -553,6 +549,7 @@ final readonly class Webpage
     }
 
     /** As in pest-plugin-browser, the same as `assertSee()`: the repetition of each call waits. */
+    #[Deprecated(message: 'Use `assertSee` instead.')]
     public function waitForText(string|int|float $text): self
     {
         return $this->assertSee($text);
@@ -1228,7 +1225,7 @@ final readonly class Webpage
      */
     public function screenshotElement(string $selector, ?string $filename = null): self
     {
-        $this->page->screenshotElement($selector, $filename ?? Screenshot::name());
+        $this->page->screenshotElement($selector, $filename);
 
         return $this;
     }
@@ -1244,21 +1241,7 @@ final readonly class Webpage
         $this->page->waitForLoadState('networkidle');
         $this->page->waitForReadyState();
         $this->page->wait(0.1);
-
-        $picture = $this->page->picture($fullPage);
-
-        // Pest fails a missing snapshot under CI with `Assert::fail()`, which this lets through.
-        try {
-            expect($picture)->toMatchSnapshot();
-        } catch (ExpectationFailedException) {
-            [$path, $snapshot] = TestSuite::getInstance()->snapshots->get();
-            $this->page->expectScreenshot(
-                $fullPage,
-                (string) base64_decode($snapshot, true),
-                pathinfo($path, PATHINFO_FILENAME),
-                $openDiff ?? Playwright::shouldShowDiffOnScreenshotAssertions(),
-            );
-        }
+        $this->page->expectScreenshot($fullPage, $openDiff ?? Playwright::shouldShowDiffOnScreenshotAssertions());
 
         return $this;
     }
