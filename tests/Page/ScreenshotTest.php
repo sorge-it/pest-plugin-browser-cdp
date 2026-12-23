@@ -35,7 +35,7 @@ it('saves the viewport with one pixel for each CSS pixel, on each device', funct
 
 it('saves the whole page by default', function (): void {
     // The page grows by a paragraph after 300 ms; the picture and the height take the same page.
-    $page = visit(site().'/elements.html')->waitForText('Arrived late');
+    $page = visit(site().'/elements.html')->assertSee('Arrived late');
     // A red end of the page, far below the viewport: the picture holds what was never in view.
     $page->script("document.body.insertAdjacentHTML('beforeend', '<div style=\"height: 100px; background: #ff0000\"></div>')");
     $page->screenshot(filename: 'page');
@@ -231,6 +231,52 @@ it('saves a picture of one element in device pixels, and fails at once for a sel
         ->toBe(sprintf('The selector `.twice` matches 2 elements on %s/screenshot.html?show=1000&move=1500; a strict locator needs one.', site()))
         ->and(withoutPicture(failure(fn (): mixed => $page->screenshotElement('#contents'))))
         ->toBe(sprintf('The screenshot of `#contents` on %s/screenshot.html?show=1000&move=1500 failed: Node is either not visible or not an HTMLElement.', site()));
+});
+
+it('gives a picture of the element of a locator, whose masks cover a highlight and end it', function (): void {
+    $page = opened(site().'/screenshot.html?plain');
+    $box = $page->page()->locator('#box');
+    $colour = static function (string $picture): string {
+        $image = imagecreatefromstring((string) base64_decode($picture, true));
+        assert($image instanceof GdImage);
+
+        return pixel($image, 200, 100);
+    };
+    $plain = $colour($box->screenshot());
+    $box->highlight();
+    $masked = $colour($box->screenshot(['mask' => [['frame' => ['guid' => $box->page()], 'selector' => '#box']]]));
+
+    expect([$plain, $masked])->toBe(['#0000ff', '#ff00ff'])
+        ->and($page->script("document.querySelectorAll('x-pw-glass').length"))->toBe(0)
+        ->and(fn (): string => $page->page()->locator('.twice')->screenshot())->toThrow(BrowserException::class, 'The selector `.twice` matches 2 elements');
+});
+
+it('shows a box with the selector over each element, also over one that comes or moves later', function (): void {
+    $page = opened(site().'/screenshot.html?plain');
+    $page->script("document.body.style.background = '#000000'; document.getElementById('box').style.background = '#000000'");
+    $page->page()->locator('.fresh')->highlight();
+    $page->page()->locator('#box')->highlight();
+    $page->page()->locator('#box')->highlight();
+    /** @return array{int, int, int} */
+    $colour = static function (int $x, int $y) use ($page): array {
+        $image = imagecreatefromstring((string) base64_decode($page->page()->picture(false), true));
+        assert($image instanceof GdImage);
+        $colour = imagecolorat($image, $x, $y);
+
+        return [($colour >> 16) & 0xFF, ($colour >> 8) & 0xFF, $colour & 0xFF];
+    };
+
+    // `#6fa8dc7f` over black, and the white tooltip 5 pixels under the box.
+    expect($colour(100, 50))->toBe([55, 84, 110])
+        ->and($colour(20, 108))->toBe([255, 255, 255])
+        ->and($page->script("document.querySelectorAll('x-pw-glass').length"))->toBe(2);
+
+    $page->script("document.getElementById('box').style.marginTop = '300px'; document.body.insertAdjacentHTML('beforeend', '<div class=\"fresh\" style=\"display: block; height: 50px\"></div><div class=\"fresh\" style=\"display: block; height: 50px\"></div>')");
+
+    // Several matches of a selector have another colour, `#f6b26b7f`.
+    expect(within(5, fn (): bool => $colour(100, 350) === [55, 84, 110]))->toBeTrue()
+        ->and($colour(100, 50))->toBe([0, 0, 0])
+        ->and($colour(1_000, 410))->toBe([123, 89, 53]);
 });
 
 it('takes an element in a frame of another site and in a frame below the viewport, and skips a frame that fails its preparation', function (): void {
