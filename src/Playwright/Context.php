@@ -117,6 +117,11 @@ final class Context
 
     private bool $closed = false;
 
+    /** Named as in 5.3.0: a test that calls `Playwright\Client` reads it. */
+    private readonly string $guid;
+
+    private readonly Clock $clock;
+
     /** @param  array<string, mixed>  $options  as `ContextOptions::context()` gives them */
     private function __construct(
         private readonly Chrome $chrome,
@@ -124,6 +129,8 @@ final class Context
         private readonly array $options,
         private readonly ServiceWorkers $workers,
     ) {
+        $this->guid = 'browser-context@'.$id;
+        $this->clock = new Clock($this);
         /** @var array{username: ?string, password: ?string}|null $proxy */
         $proxy = $options['proxy'] ?? null;
         $username = $proxy['username'] ?? '';
@@ -337,6 +344,46 @@ final class Context
         return $this->tracing;
     }
 
+    /** The id of the context for `Client::execute()`. */
+    public function guid(): string
+    {
+        return $this->guid;
+    }
+
+    /** The clock of each page of the context, as `context.clock` of Playwright. */
+    public function clock(): Clock
+    {
+        return $this->clock;
+    }
+
+    /** The open page of the id. */
+    public function page(string $guid): ?Page
+    {
+        return array_find($this->openPages(), static fn (Page $page): bool => $page->guid() === $guid);
+    }
+
+    /**
+     * Runs the script where the page runs in each frame of the open pages, as
+     * `safeNonStallingEvaluateInAllFrames()` of Playwright: a frame that goes meanwhile, or that
+     * goes to another document, is left out.
+     */
+    public function evaluateInFrames(string $script): void
+    {
+        foreach ($this->openPages() as $page) {
+            foreach ($page->frames()->all() as $frame) {
+                try {
+                    $frame->evaluateRaw($script);
+                } catch (GoneException) {
+                    continue;
+                } catch (BrowserException $browserException) {
+                    if (preg_match(Frame::DOCUMENT_LEFT, $browserException->getMessage()) !== 1) {
+                        throw $browserException;
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Runs the script in each document of this context before its own scripts, from the next
      * document on, as in Playwright.
@@ -344,10 +391,18 @@ final class Context
     public function addInitScript(string $script): self
     {
         $this->ensureOpen();
+        $pages = $this->openPages();
+        // A frame of another site that attaches from here on gets the script with its setup.
+        $sessions = array_merge(...array_map(static fn (Page $page): array => $page->frames()->sessions(), array_values($pages)));
         $this->initScripts[] = $script;
+        $call = ['Page.addScriptToEvaluateOnNewDocument', ['source' => $script]];
 
-        foreach ($this->openPages() as $page) {
-            $page->send('Page.addScriptToEvaluateOnNewDocument', ['source' => $script]);
+        foreach ($pages as $page) {
+            $page->send(...$call);
+        }
+
+        foreach ($sessions as $session) {
+            $this->notifySession($session, [$call]);
         }
 
         return $this;
@@ -592,13 +647,24 @@ final class Context
             $sessions = [...$sessions, ...$page->frames()->sessions(), ...$page->frames()->workers()];
         }
 
+        foreach ($sessions as $session) {
+            $this->notifySession($session, $network);
+        }
+    }
+
+    /**
+     * As `notify()`, to the session of a frame of another site or of a worker, which can leave at
+     * any time and then gives no answer.
+     *
+     * @param  list<array{string, array<string, mixed>}>  $calls
+     */
+    private function notifySession(Session $session, array $calls): void
+    {
         $connection = $this->chrome->connection();
 
-        foreach ($sessions as $session) {
-            $this->notify(static function (string $method, array $params) use ($connection, $session): void {
-                $connection->sendWithoutAnswer($session, new Message($method, $params));
-            }, $network);
-        }
+        $this->notify(static function (string $method, array $params) use ($connection, $session): void {
+            $connection->sendWithoutAnswer($session, new Message($method, $params));
+        }, $calls);
     }
 
     /**
@@ -614,7 +680,7 @@ final class Context
                 $send($method, $params);
             }
         } catch (CommunicationException|TargetDestroyed) {
-            // A session that has gone, or a browser that has ended, has nothing to turn off.
+            // A session that has gone, or a browser that has ended, has nothing to set up or to turn off.
         }
     }
 
