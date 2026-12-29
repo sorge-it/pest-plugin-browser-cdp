@@ -8,8 +8,8 @@
 // The selector engines and action checks of Playwright for `Locator`, in an isolated world, or
 // where the page runs for an engine of the context without `contentScript`. The chain lists levels,
 // the outermost first; in each, the first selector with a match counts. `world` keeps the state
-// between calls; where the page runs, it is not a global of the page. An `Element` calls it with
-// an empty chain and itself as `handle`, and a highlight calls it again by its name.
+// between calls; where the page runs, it is not a global of the page. An `Element` is the `handle`:
+// the match of an empty chain, or the scope of any other. A highlight calls it again by its name.
 (async function engine(chain, operation, argument, strict, frameVisible = true, custom = [], isolated = true, world = globalThis, handle = null) {
     // An error of a selector, with the message of Playwright. The locator reports it as a selector
     // that is not valid; any other error of the page fails the script.
@@ -1398,6 +1398,19 @@
         return role === 'menu' ? '' : null;
     };
 
+    // As `compositeString()` of Playwright: `sources` gets each element that gives a part of the
+    // text, or this one when no element in it does.
+    const sourced = (node, { sources }, compute) => {
+        const before = sources?.length;
+        const text = compute();
+
+        if (text && sources?.length === before) {
+            sources?.push(node);
+        }
+
+        return text;
+    };
+
     // As `getTextAlternativeInternal()` of Playwright: the steps of
     // https://w3c.github.io/accname/#computation-steps, with the differences of the browsers that
     // Playwright takes.
@@ -1429,6 +1442,10 @@
             })).join(' ');
 
             if (name) {
+                if (options.derived && options.embeddedInTargetElement && labelledBy.some((ref) => node.contains(ref))) {
+                    options.derived.value = true;
+                }
+
                 return name;
             }
         }
@@ -1438,7 +1455,7 @@
         const own = [...(node.labels ?? [])].includes(node) || (labelledBy ?? []).includes(node);
 
         if ((options.embeddedInLabel || options.embeddedInLabelledBy || options.embeddedInTargetElement === 'descendant') && !own) {
-            const value = embeddedControl(node, role, tag, childOptions);
+            const value = sourced(node, options, () => embeddedControl(node, role, tag, childOptions));
 
             if (value !== null) {
                 options.visited.add(node);
@@ -1453,10 +1470,10 @@
         if (ariaLabel.trim()) {
             options.visited.add(node);
 
-            return ariaLabel;
+            return sourced(node, options, () => ariaLabel);
         }
 
-        const native = presentational(role) ? null : nativeAlternative(node, tag, labelledBy, options, childOptions);
+        const native = presentational(role) ? null : sourced(node, options, () => nativeAlternative(node, tag, labelledBy, options, childOptions));
 
         if (native !== null) {
             return native;
@@ -1466,18 +1483,29 @@
         if (allowsNameFromContent(role, options.embeddedInTargetElement === 'descendant') || (tag === 'SUMMARY' && !presentational(role))
             || options.embeddedInLabelledBy || options.embeddedInDescribedBy || options.embeddedInLabel || options.embeddedInNativeTextAlternative) {
             options.visited.add(node);
+            const before = options.sources?.length;
             const name = accumulated(node, childOptions);
+
+            if (name.trim()) {
+                options.sources?.push(node);
+
+                if (options.derived && options.embeddedInTargetElement) {
+                    options.derived.value = true;
+                }
+            }
 
             if (options.embeddedInTargetElement === 'self' ? name.trim() : name) {
                 return name;
             }
+
+            options.sources?.splice(before);
         }
 
         // Step 2i: the title.
         options.visited.add(node);
         const title = node.getAttribute('title') || '';
 
-        return (!presentational(role) || tag === 'IFRAME' || tag === 'FRAME') && title.trim() ? title : '';
+        return (!presentational(role) || tag === 'IFRAME' || tag === 'FRAME') && title.trim() ? sourced(node, options, () => title) : '';
     };
 
     const prohibitsName = ['caption', 'code', 'definition', 'deletion', 'emphasis', 'generic', 'insertion', 'mark', 'paragraph', 'presentation', 'strong', 'subscript', 'suggestion',
@@ -2073,6 +2101,12 @@
         'internal:has-not-text', 'internal:and', 'internal:or', 'internal:chain', 'role', 'internal:attr', 'internal:label', 'internal:text', 'internal:role',
         'internal:testid', 'internal:describe', 'aria-ref', 'aria-template'];
 
+    // What the ARIA tree of `inspect.js` needs.
+    const treeTools = {
+        world, visible, normalize, roleOf, disabled, checkedRoles, disabledRoles, expandedRoles, levelRoles, pressedRoles, selectedRoles,
+        ariaChecked, ariaPressed, ariaSelected, ariaExpanded, ariaLevel, hiddenForAria, notRendered, contentOf, prohibitsName, textAlternative, flat,
+    };
+
     // As the engines of `injectedScript.ts` of Playwright.
     const isElement = (root) => root.nodeType === Node.ELEMENT_NODE;
     const byAttribute = (attribute, pierce) => (root, part) => queryCSS(root, `[${attribute}=${JSON.stringify(part.body)}]`, pierce);
@@ -2135,9 +2169,21 @@
         }],
         ['internal:role', byRole(true)],
         ['internal:describe', (root) => (isElement(root) ? [root] : [])],
-        // Playwright finds an element of `aria-ref=` only in its last ARIA snapshot, which
-        // pest-plugin-browser never takes.
-        ['aria-ref', () => []],
+        // As Playwright, only in the last ARIA snapshot of the document.
+        ['aria-ref', (root, part) => (world.__cdpAriaRefs?.get(part.body)?.isConnected ? [world.__cdpAriaRefs.get(part.body)] : [])],
+        ['aria-template', (root, part) => {
+            const template = JSON.parse(part.body);
+            const start = root.nodeType === Node.DOCUMENT_NODE ? root.documentElement : root;
+            let search;
+            // Not in `use`: `inspect` is async, so an error there does not come here.
+            engine.inspect(treeTools, 'console', {
+                use: ({ elementsOfTemplate }) => {
+                    search = elementsOfTemplate;
+                },
+            });
+
+            return start === null ? [] : search(start, template);
+        }],
     ]);
 
     // Each source of `selectorEngines` gives an object with `queryAll()`, evaluated once in the world
@@ -2145,10 +2191,10 @@
     // must be a node; a `NodeList` counts as its nodes.
     world.__cdpEngines ??= new Map();
 
-    for (const { name, source } of custom) {
+    for (const { name, source, create = () => globalThis.eval(`(${source})`) } of custom) {
         engines.set(name, (root, part) => {
             if (!world.__cdpEngines.has(name)) {
-                world.__cdpEngines.set(name, globalThis.eval(`(${source})`));
+                world.__cdpEngines.set(name, create());
             }
 
             const found = [...world.__cdpEngines.get(name).queryAll(root, part.body)];
@@ -2292,7 +2338,7 @@
         delete world.__cdpHitTarget;
         state?.end();
 
-        return { count: 0, blocked: state?.blocked ?? null };
+        return { count: 0, blocked: state?.blocked ?? null, decided: state?.decided ?? null };
     }
 
     let elements;
@@ -2322,19 +2368,6 @@
             return { count: 0, main: true };
         }
 
-        let out = null;
-
-        levels.flat().forEach(({ chunks }) => chunks.forEach((chunk) => eachPart(chunk, (part) => {
-            if (part.name === 'aria-template') {
-                out ??= 'aria-template=';
-            }
-        })));
-
-        // The ARIA template of `toMatchAriaSnapshot()` is out of scope.
-        if (out !== null) {
-            return { count: 0, out };
-        }
-
         // In each level, the first selector with a match under the matches of the level before. A
         // selector that enters a frame, or starts in any frame, hands the rest of the chain to PHP.
         let roots = [handle ?? document];
@@ -2344,6 +2377,14 @@
             let found = [];
 
             for (const { any, chunks } of level) {
+                // As `_jumpToAriaRefFrameIfNeeded()` of Playwright: the reference names its frame.
+                const [first] = chunks[0].parts;
+                const other = index === 0 && first.name === 'aria-ref' ? /^f(\d+)e\d+$/.exec(first.body) : null;
+
+                if (other !== null && !world.__cdpAriaRefs?.has(first.body)) {
+                    return { count: 0, jump: Number(other[1]) };
+                }
+
                 if (any) {
                     // As `_anyFrameCandidates()` of Playwright: this frame, then the frame of each
                     // `iframe` and `frame` under the matches so far, at any depth.
@@ -2382,7 +2423,7 @@
     // each match, a read of one element marks the first, and any other read marks none. The
     // snapshotter of a trace keeps the mark, so the snapshot at the input highlights the target.
     const mark = {
-        target: 'all', point: 'all', fill: 'all', select: 'all', focus: 'all', 'file input': 'all',
+        target: 'all', point: 'all', fill: 'all', select: 'all', focus: 'all', blur: 'all', 'file input': 'all', expect: 'all',
         files: 'all', checked: 'first', attribute: 'first', text: 'first',
         'inner html': 'first', 'inner text': 'first', 'input value': 'first', enabled: 'first', editable: 'first',
     }[operation];
@@ -2396,7 +2437,10 @@
         }
     }
 
-    const element = elements[0];
+    // As `retarget()` of Playwright: for an action or a state, the element around a text node stands
+    // for it; null for a node without one, such as the document.
+    const forElement = ['checked', 'drop', 'editable', 'enabled', 'file input', 'files', 'fill', 'first visible', 'input value', 'point', 'screenshot', 'scrollable', 'select', 'select text', 'state', 'target'];
+    const element = elements[0]?.nodeType !== Node.ELEMENT_NODE && forElement.includes(operation) ? elements[0]?.parentElement : elements[0];
 
     const frame = () => new Promise((resolve) => world.requestAnimationFrame(resolve));
 
@@ -2550,29 +2594,40 @@
         };
 
         // As `_retryPointerAction()` of Playwright: each new attempt scrolls the element to another
-        // edge, which moves it from under a fixed bar.
+        // edge, which moves it from under a fixed bar. Only one that passed the checks and `scrolled`
+        // counts: Playwright waits up to 500 ms between its attempts, so few of them fail a check.
         const edge = [null, 'end', 'center', 'start'][attempt % 4];
+        const bring = () => {
+            if (scroll && edge !== null) {
+                element.scrollIntoView({ block: edge, inline: edge, behavior: 'instant' });
+            } else if (scroll && position === null) {
+                scrollIfNeeded();
+            } else if (scroll) {
+                reveal(() => {
+                    const rect = element.getBoundingClientRect();
 
-        if (scroll && edge !== null) {
-            element.scrollIntoView({ block: edge, inline: edge, behavior: 'instant' });
-        } else if (scroll && position === null) {
+                    return { x: rect.left + position.x, y: rect.top + position.y };
+                });
+            }
+        };
+
+        // As `_performPointerAction()` of Playwright: only a stable element scrolls, as a page can
+        // react to a scroll. In an iframe it gets into view before too: one out of view draws no
+        // frames. Not to the edge, or each check of an element that moves would scroll again.
+        if (scroll && window.parent !== window) {
             scrollIfNeeded();
-        } else if (scroll) {
-            reveal(() => {
-                const rect = element.getBoundingClientRect();
-
-                return { x: rect.left + position.x, y: rect.top + position.y };
-            });
         }
 
         if (!force && !(await stable())) {
             return { wait: 'the element is not stable' };
         }
 
+        bring();
+
         const rects = [...element.getClientRects()];
 
         if (rects.length === 0) {
-            return force ? { error: 'Element is not visible' } : { wait: 'the element is not visible' };
+            return force ? { error: 'Element is not visible' } : { wait: 'the element is not visible', scrolled: true };
         }
 
         let x;
@@ -2589,7 +2644,7 @@
                 .find((rect) => (rect.right - rect.left) * (rect.bottom - rect.top) > 0.99);
 
             if (area === undefined) {
-                return force ? { error: 'Element is outside of the viewport' } : { wait: 'the element is outside of the viewport' };
+                return force ? { error: 'Element is outside of the viewport' } : { wait: 'the element is outside of the viewport', scrolled: true };
             }
 
             x = (area.left + area.right) / 2;
@@ -2635,7 +2690,7 @@
             }
         }
 
-        return { wait: `${describe(hit)} receives the ${action} instead` };
+        return { wait: `${describe(hit)} receives the ${action} instead`, scrolled: true };
     };
 
     // As `retarget()` of Playwright: the element, or the button around it, and with `followLabel`
@@ -2832,23 +2887,24 @@
     };
 
     // As `selectOptions()` of Playwright, once the element is visible and the field enabled: each
-    // value picks the first option of that value or label, or each one in a `multiple` select.
-    const selectOptions = (values) => {
+    // choice picks the first option that has all it names, or each one in a `multiple` select.
+    // `force` skips the checks.
+    const selectOptions = ({ options, force }) => {
         const field = retarget();
 
-        if (!frameVisible) {
+        if (!force && !frameVisible) {
             return { wait: 'the element is inside a hidden frame' };
         }
 
-        if (!visible(element)) {
+        if (!force && !visible(element)) {
             return { wait: 'the element is not visible' };
         }
 
-        if (disabled(field)) {
+        if (!force && disabled(field)) {
             return { wait: 'the element is not enabled' };
         }
 
-        if (inert(field)) {
+        if (!force && inert(field)) {
             return { wait: 'the element is inert' };
         }
 
@@ -2857,10 +2913,13 @@
         }
 
         const chosen = [];
-        let remaining = values;
+        let remaining = options;
 
-        for (const option of field.options) {
-            const wanted = (value) => value === option.value || value === option.label || normalize(value) === normalize(option.label);
+        for (const [index, option] of [...field.options].entries()) {
+            const labelled = (label) => label === option.label || normalize(label) === normalize(option.label);
+            const wanted = ({ element: chosenElement, valueOrLabel, value, label, index: position }) => (chosenElement === undefined || world.__cdpObjects?.[chosenElement] === option)
+                && (valueOrLabel === undefined || valueOrLabel === option.value || labelled(valueOrLabel))
+                && (value === undefined || value === option.value) && (label === undefined || labelled(label)) && (position === undefined || position === index);
 
             if (!remaining.some(wanted)) {
                 continue;
@@ -2871,9 +2930,9 @@
             }
 
             chosen.push(option);
-            remaining = field.multiple ? remaining.filter((value) => !wanted(value)) : [];
+            remaining = field.multiple ? remaining.filter((choice) => !wanted(choice)) : [];
 
-            if (remaining.length === 0) {
+            if (!field.multiple) {
                 break;
             }
         }
@@ -2890,7 +2949,7 @@
         field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         field.dispatchEvent(new Event('change', { bubbles: true }));
 
-        return {};
+        return { value: chosen.map((option) => option.value) };
     };
 
     // As the state `checked` of Playwright: an input of the type `checkbox` or `radio`, or an
@@ -2914,6 +2973,10 @@
     // have the focus gets the caret at its start; `keepSelection` leaves it. The focus of its
     // document or shadow root decides, as the page emulates the focus of the window.
     const focus = (keepSelection) => {
+        if (element.nodeType !== Node.ELEMENT_NODE) {
+            return { error: 'Node is not an element' };
+        }
+
         const root = element.getRootNode();
         const focused = root.activeElement === element;
 
@@ -2934,16 +2997,34 @@
         return {};
     };
 
-    // As `setInputFiles()` of Playwright with the payloads of files: the field of the element, which
-    // need not be visible, gets them, then `input` and `change`. Without payloads, only the checks.
-    const files = (payloads) => {
+    const transfer = (payloads) => {
+        const files = new DataTransfer();
+
+        for (const { name, mimeType, buffer, lastModifiedMs } of payloads) {
+            files.items.add(new File([Uint8Array.from(atob(buffer), (character) => character.charCodeAt(0))], name, { type: mimeType, lastModified: lastModifiedMs }));
+        }
+
+        return files;
+    };
+
+    // As the check of `_setInputFiles()` of Playwright: the field of the element, which need not be
+    // visible, takes these files. The frame in PHP reads the field in this world for paths.
+    const fileInput = ({ multiple = false, directory = false } = {}) => {
         const field = retarget();
 
         if (field.nodeName !== 'INPUT') {
             return { error: 'Node is not an HTMLInputElement' };
         }
 
-        if (field.webkitdirectory) {
+        if (multiple && !field.multiple && !field.webkitdirectory) {
+            return { error: 'Non-multiple file input can only accept single file' };
+        }
+
+        if (directory && !field.webkitdirectory) {
+            return { error: 'File input does not support directories, pass individual files instead' };
+        }
+
+        if (!directory && field.webkitdirectory) {
             return { error: '[webkitdirectory] input requires passing a path to a directory' };
         }
 
@@ -2951,28 +3032,50 @@
             return { error: 'Not an input[type=file] element' };
         }
 
-        if (payloads === null) {
-            return {};
+        world.__cdpFrameOwners = [field];
+
+        return {};
+    };
+
+    // As `setInputFiles()` of Playwright with the payloads of files, then `input` and `change`.
+    const files = (payloads) => {
+        const checkedInput = fileInput({ multiple: payloads.length > 1 });
+
+        if (checkedInput.error !== undefined) {
+            return checkedInput;
         }
 
-        const transfer = new DataTransfer();
-
-        for (const { name, mimeType, buffer } of payloads) {
-            transfer.items.add(new File([Uint8Array.from(atob(buffer), (character) => character.charCodeAt(0))], name, { type: mimeType }));
-        }
-
-        field.files = transfer.files;
+        const field = retarget();
+        field.files = transfer(payloads).files;
         field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         field.dispatchEvent(new Event('change', { bubbles: true }));
 
         return {};
     };
 
+    // As `_drop()` of Playwright: the drag events with the files and the data at the point.
+    const drop = ({ payloads, data, x, y }) => {
+        const dataTransfer = transfer(payloads);
+        data.forEach(({ mimeType, value }) => dataTransfer.setData(mimeType, value));
+        const send = (type) => element.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer }));
+        send('dragenter');
+
+        if (send('dragover')) {
+            send('dragleave');
+
+            return { error: 'Drop target did not accept the drop — its dragover handler did not call preventDefault()' };
+        }
+
+        send('drop');
+
+        return {};
+    };
+
     // As `inputValue()` of Playwright: the value of the field, or of the field of its label.
     const inputValue = () => {
-        const field = retarget();
+        const field = element && retarget();
 
-        return ['INPUT', 'TEXTAREA', 'SELECT'].includes(field.nodeName) ? { value: field.value } : { error: 'Node is not an <input>, <textarea> or <select> element' };
+        return ['INPUT', 'TEXTAREA', 'SELECT'].includes(field?.nodeName) ? { value: field.value } : { error: 'Node is not an <input>, <textarea> or <select> element' };
     };
 
     // As `isChecked()` of each match in turn, as pest-plugin-browser asks them: the first that is
@@ -3016,7 +3119,7 @@
         pane.showPopover();
         let drawn = null;
 
-        const draw = (nodes, color, label = null) => {
+        const draw = (nodes, color, label = null, css = '') => {
             const boxes = nodes.map((node) => node.getBoundingClientRect());
             const state = JSON.stringify([color, boxes]);
 
@@ -3030,6 +3133,7 @@
             for (const [index, box] of boxes.entries()) {
                 const cover = document.createElement('x-pw-highlight');
                 Object.assign(cover.style, { backgroundColor: color, left: `${box.x}px`, top: `${box.y}px`, width: `${box.width}px`, height: `${box.height}px` });
+                cover.style.cssText += css;
                 root.append(cover);
 
                 if (label === null) {
@@ -3058,18 +3162,15 @@
         return { pane, draw };
     };
 
+    const hideHighlight = () => world.__cdpHighlights?.get(JSON.stringify(chain))?.remove();
+
     // As `setElementHighlights()` of Playwright: the matches are found again at each frame, until
-    // the pane or the document is gone. A second highlight of the same chain changes nothing.
-    const highlight = async (label) => {
-        const key = JSON.stringify(chain);
-        world.__cdpHighlights ??= new Map();
-
-        if (world.__cdpHighlights.get(key)?.isConnected) {
-            return;
-        }
-
+    // the pane or the document is gone. A highlight takes the place of the one of the same chain.
+    const highlight = async ({ label, style }) => {
+        hideHighlight();
         const { pane, draw } = overlay();
-        world.__cdpHighlights.set(key, pane);
+        world.__cdpHighlights ??= new Map();
+        world.__cdpHighlights.set(JSON.stringify(chain), pane);
 
         const tick = async () => {
             if (!pane.isConnected) {
@@ -3078,7 +3179,7 @@
 
             const { nodes = [] } = await engine(chain, 'nodes', null, false, frameVisible, custom, isolated, world);
             const targets = nodes.filter((node) => node.nodeName !== 'X-PW-GLASS');
-            draw(targets, targets.length > 1 ? '#f6b26b7f' : '#6fa8dc7f', label);
+            draw(targets, targets.length > 1 ? '#f6b26b7f' : '#6fa8dc7f', label, style);
             world.requestAnimationFrame(tick);
         };
 
@@ -3095,6 +3196,13 @@
         return box?.isConnected ? { count: 1, ...checked(box) } : { count: 0 };
     }
 
+    // What the operations of `inspect.js` need.
+    const tools = () => ({
+        ...treeTools, SelectorError, element, elements, shown, textOf, parentOf, retarget, isReadonly, notEditable, checked,
+        accessibleName, accessibleDescription, idRefs, labelledByElements, labelsOf,
+        closestCrossShadow, parseSelector, parseAttributeSelector, stringify, eachPart, engines, querySelectorAll, serialize: engine.serialize, revive: engine.revive,
+    });
+
     // These take each match, or none.
     switch (operation) {
         case 'nodes':
@@ -3103,9 +3211,18 @@
             await highlight(argument);
 
             return answer;
+        case 'hide highlight':
+            hideHighlight();
+
+            return answer;
         case 'evaluate':
             // An empty chain stands for no element.
-            return { ...answer, value: await globalThis.eval(`(${argument})`)(chain.length === 0 ? [] : elements) };
+            return { ...answer, value: await globalThis.eval(`(${argument})`)(chain.length === 0 ? [] : elements, world.__cdpObjects) };
+    }
+
+    // As `waitForSelector()` of Playwright, a wait inside a handle fails once its element left the page.
+    if (operation === 'first visible' && handle?.isConnected === false) {
+        return { ...answer, error: 'Element is not attached to the DOM' };
     }
 
     // A strict locator with more than one match fails at once, as in Playwright: no action, such
@@ -3115,15 +3232,30 @@
     }
 
     // As `assertDone()` of Playwright: an action on a handle fails once its element left the page.
-    // Such an element is hidden and stable, and its text stays readable.
-    if (!element.isConnected && ['point', 'screenshot', 'scrollable', 'select text', 'state'].includes(operation)) {
+    // Such an element is hidden and stable, its text stays readable, and its field takes files.
+    const attached = ['blur', 'checked', 'drop', 'editable', 'enabled', 'fill', 'focus', 'point', 'screenshot', 'scrollable', 'select', 'select text', 'state', 'target'];
+
+    if (element === null && operation === 'first visible') {
+        return { ...answer, visible: false };
+    }
+
+    if (element === null && operation === 'input value') {
+        return { ...answer, ...inputValue() };
+    }
+
+    if (element === null || (!element.isConnected && attached.includes(operation))) {
         return ['hidden', 'stable'].includes(argument) ? answer : { ...answer, error: 'Element is not attached to the DOM' };
     }
 
     switch (operation) {
+        case 'evaluate until true':
+            return globalThis.eval(`(${argument})`)(element, world.__cdpObjects) ? answer : { ...answer, wait: 'the function gives no value that is true' };
         case 'visible':
             return { ...answer, visible: elements.some(shown) };
         case 'first visible':
+            // For the handle that `waitForElement()` in PHP gives.
+            world.__cdpFrameOwners = [element];
+
             return { ...answer, visible: shown(element) };
         case 'owners':
             // For `contentFrames()` of the frame in PHP, which reads them in this world.
@@ -3155,7 +3287,7 @@
             return { ...answer, disabled: disabled(retarget()) };
         case 'editable':
             // As pest-plugin-browser: an element that no text goes into is not editable.
-            return { ...answer, editable: isReadonly(retarget()) === false && !disabled(retarget()) };
+            return { ...answer, editable: isReadonly(retarget()) === false && !disabled(retarget()), refused: isReadonly(retarget()) === null ? notEditable.error : null };
         case 'focused':
             return { ...answer, focused: elements.some((node) => node.getRootNode().activeElement === node) };
         case 'point':
@@ -3177,12 +3309,18 @@
         case 'focus':
             return { ...answer, ...focus(argument === true) };
         case 'file input':
-            return { ...answer, ...files(null) };
+            return { ...answer, ...fileInput(argument ?? undefined) };
         case 'files':
             return { ...answer, ...files(argument) };
+        case 'drop':
+            return { ...answer, ...drop(argument) };
+        case 'blur':
+            element.blur?.();
+
+            return element.nodeType === Node.ELEMENT_NODE ? answer : { ...answer, error: 'Node is not an element' };
         case 'input value':
             return { ...answer, ...inputValue() };
         default:
-            return answer;
+            return { ...answer, ...(await engine.inspect?.(tools(), operation, argument)) };
     }
 })

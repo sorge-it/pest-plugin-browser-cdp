@@ -25,6 +25,15 @@ final class ContextOptions
     /** As Playwright, before the scripts of each document of a context with `serviceWorkers: 'block'`. */
     public const string BLOCK_SERVICE_WORKERS = "\nif (self.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = async () => { console.warn('Service Worker registration blocked by Playwright'); };\n";
 
+    /** The media that a context and `emulateMedia()` take, and the values of each. */
+    private const array MEDIA = [
+        'media' => ['screen', 'print', 'no-override'],
+        'colorScheme' => ['dark', 'light', 'no-preference', 'no-override'],
+        'reducedMotion' => ['reduce', 'no-preference', 'no-override'],
+        'forcedColors' => ['active', 'none', 'no-override'],
+        'contrast' => ['no-preference', 'more', 'no-override'],
+    ];
+
     /** The engines that `Selectors` of Playwright keeps for itself. */
     private const array PREDEFINED_ENGINES = [
         'css', 'css:light', 'xpath', 'xpath:light', '_react', '_vue', 'text', 'text:light', 'id', 'id:light', 'data-testid', 'data-testid:light',
@@ -96,17 +105,8 @@ final class ContextOptions
         $names = [];
 
         foreach ($engines as ['name' => $name]) {
-            match (true) {
-                preg_match('/^[a-zA-Z_0-9-]+$/D', $name) !== 1 => throw new BrowserException('Selector engine name may only contain [a-zA-Z0-9_] characters'),
-                in_array($name, self::PREDEFINED_ENGINES, true) => throw new BrowserException(sprintf('"%s" is a predefined selector engine', $name)),
-                isset($names[$name]) => throw new BrowserException(sprintf('"%s" selector engine has been already registered', $name)),
-                default => $names[$name] = true,
-            };
-        }
-
-        // Playwright records each page with ffmpeg.
-        if ($video !== null) {
-            throw NotImplementedException::outOfScope('The option `recordVideo` of `visit()`');
+            self::verifyEngine($name, $names);
+            $names[] = $name;
         }
 
         return $checked;
@@ -172,6 +172,155 @@ final class ContextOptions
     }
 
     /**
+     * The scheme of `PageEmulateMediaParams`.
+     *
+     * @param  array<array-key, mixed>  $options
+     * @return array<string, string>
+     */
+    public static function media(array $options): array
+    {
+        $media = [];
+
+        foreach (self::MEDIA as $key => $values) {
+            $media[$key] = Validator::optional($options, $key, '', static fn (mixed $value, string $path): string => Validator::enum($value, $path, $values));
+        }
+
+        return array_filter($media, is_string(...));
+    }
+
+    /**
+     * As the type of `geolocation` in the protocol, with the `accuracy` of `verifyGeolocation()`: 0
+     * unless set.
+     *
+     * @return array{longitude: float, latitude: float, accuracy: float}
+     */
+    public static function geolocation(mixed $value, string $path): array
+    {
+        $position = Validator::object($value, $path);
+
+        return [
+            'longitude' => Validator::required($position, 'longitude', $path, 'float', Validator::float(...)),
+            'latitude' => Validator::required($position, 'latitude', $path, 'float', Validator::float(...)),
+            'accuracy' => Validator::optional($position, 'accuracy', $path, Validator::float(...)) ?? 0.0,
+        ];
+    }
+
+    /** @param  array{longitude: float, latitude: float, accuracy: float}|null  $geolocation */
+    public static function verifyGeolocation(?array $geolocation): void
+    {
+        match (true) {
+            $geolocation === null => null,
+            $geolocation['longitude'] < -180 || $geolocation['longitude'] > 180 => throw new BrowserException('geolocation.longitude: precondition -180 <= LONGITUDE <= 180 failed.'),
+            $geolocation['latitude'] < -90 || $geolocation['latitude'] > 90 => throw new BrowserException('geolocation.latitude: precondition -90 <= LATITUDE <= 90 failed.'),
+            $geolocation['accuracy'] < 0 => throw new BrowserException('geolocation.accuracy: precondition 0 <= ACCURACY failed.'),
+            default => null,
+        };
+    }
+
+    /**
+     * As `register()` of `Selectors`.
+     *
+     * @param  list<string>  $registered  the names of the engines that the context has
+     */
+    public static function verifyEngine(string $name, array $registered): void
+    {
+        match (true) {
+            preg_match('/^[a-zA-Z_0-9-]+$/D', $name) !== 1 => throw new BrowserException('Selector engine name may only contain [a-zA-Z0-9_] characters'),
+            in_array($name, self::PREDEFINED_ENGINES, true) => throw new BrowserException(sprintf('"%s" is a predefined selector engine', $name)),
+            in_array($name, $registered, true) => throw new BrowserException(sprintf('"%s" selector engine has been already registered', $name)),
+            default => null,
+        };
+    }
+
+    /** @return array{name: string, value: string} */
+    public static function nameValue(mixed $value, string $path): array
+    {
+        $pair = Validator::object($value, $path);
+
+        return [
+            'name' => Validator::required($pair, 'name', $path, 'string', Validator::string(...)),
+            'value' => Validator::required($pair, 'value', $path, 'string', Validator::string(...)),
+        ];
+    }
+
+    /** @return array{name: string, source: string, contentScript: bool} */
+    public static function selectorEngine(mixed $value, string $path): array
+    {
+        $engine = Validator::object($value, $path);
+
+        return [
+            'name' => Validator::required($engine, 'name', $path, 'string', Validator::string(...)),
+            'source' => Validator::required($engine, 'source', $path, 'string', Validator::string(...)),
+            'contentScript' => Validator::optional($engine, 'contentScript', $path, Validator::boolean(...)) ?? false,
+        ];
+    }
+
+    /** @return array{username: string, password: string, origin: ?string, send: ?string} */
+    public static function httpCredentials(mixed $value, string $path): array
+    {
+        $credentials = Validator::object($value, $path);
+
+        return [
+            'username' => Validator::required($credentials, 'username', $path, 'string', Validator::string(...)),
+            'password' => Validator::required($credentials, 'password', $path, 'string', Validator::string(...)),
+            'origin' => Validator::optional($credentials, 'origin', $path, Validator::string(...)),
+            'send' => Validator::optional($credentials, 'send', $path, static fn (mixed $send, string $at): string => Validator::enum($send, $at, ['always', 'unauthorized'])),
+        ];
+    }
+
+    /**
+     * As the type of `storageState` in the protocol: the cookies, the storage of each origin and the
+     * credentials of WebAuthn, each checked as in its order.
+     *
+     * @return array<string, list<mixed>>
+     */
+    public static function storageState(mixed $value, string $path): array
+    {
+        $state = Validator::object($value, $path);
+        $list = static fn (callable $item): Closure => static fn (mixed $entries, string $at): array => Validator::array($entries, $at, $item);
+
+        return array_filter([
+            'cookies' => Validator::optional($state, 'cookies', $path, $list(self::cookie(...))),
+            'origins' => Validator::optional($state, 'origins', $path, $list(self::originStorage(...))),
+            'credentials' => Validator::optional($state, 'credentials', $path, $list(self::virtualCredential(...))),
+        ], static fn (?array $field): bool => $field !== null);
+    }
+
+    /** @return array{width: int, height: int} */
+    public static function size(mixed $value, string $path): array
+    {
+        $size = Validator::object($value, $path);
+
+        return [
+            'width' => Validator::required($size, 'width', $path, 'integer', Validator::integer(...)),
+            'height' => Validator::required($size, 'height', $path, 'integer', Validator::integer(...)),
+        ];
+    }
+
+    /** @return array{duration: ?float, position: ?string, fontSize: ?int, cursor: ?string, style: array{point: ?string, highlight: ?string, title: ?string}|null} */
+    public static function showActions(mixed $value, string $path): array
+    {
+        $actions = Validator::object($value, $path);
+        $string = Validator::string(...);
+
+        return [
+            'duration' => Validator::optional($actions, 'duration', $path, Validator::float(...)),
+            'position' => Validator::optional($actions, 'position', $path, static fn (mixed $position, string $at): string => Validator::enum($position, $at, ['top-left', 'top', 'top-right', 'bottom-left', 'bottom', 'bottom-right'])),
+            'fontSize' => Validator::optional($actions, 'fontSize', $path, Validator::integer(...)),
+            'cursor' => Validator::optional($actions, 'cursor', $path, static fn (mixed $cursor, string $at): string => Validator::enum($cursor, $at, ['none', 'pointer'])),
+            'style' => Validator::optional($actions, 'style', $path, static function (mixed $style, string $at) use ($string): array {
+                $style = Validator::object($style, $at);
+
+                return [
+                    'point' => Validator::optional($style, 'point', $at, $string),
+                    'highlight' => Validator::optional($style, 'highlight', $at, $string),
+                    'title' => Validator::optional($style, 'title', $at, $string),
+                ];
+            }),
+        ];
+    }
+
+    /**
      * The scheme of `BrowserNewContextParams`, in its order.
      *
      * @return array<string, Closure(mixed, string): mixed>
@@ -202,11 +351,11 @@ final class ContextOptions
             'deviceScaleFactor' => Validator::float(...),
             'isMobile' => $boolean,
             'hasTouch' => $boolean,
-            'colorScheme' => $enum('dark', 'light', 'no-preference', 'no-override'),
-            'reducedMotion' => $enum('reduce', 'no-preference', 'no-override'),
-            'forcedColors' => $enum('active', 'none', 'no-override'),
+            'colorScheme' => $enum(...self::MEDIA['colorScheme']),
+            'reducedMotion' => $enum(...self::MEDIA['reducedMotion']),
+            'forcedColors' => $enum(...self::MEDIA['forcedColors']),
             'acceptDownloads' => $enum('accept', 'deny', 'internal-browser-default'),
-            'contrast' => $enum('no-preference', 'more', 'no-override'),
+            'contrast' => $enum(...self::MEDIA['contrast']),
             'baseURL' => $string,
             'recordVideo' => self::recordVideo(...),
             'strictSelectors' => $boolean,
@@ -216,46 +365,6 @@ final class ContextOptions
             'proxy' => self::proxy(...),
             'storageState' => self::storageState(...),
         ];
-    }
-
-    /** @return array{width: int, height: int} */
-    private static function size(mixed $value, string $path): array
-    {
-        $size = Validator::object($value, $path);
-
-        return [
-            'width' => Validator::required($size, 'width', $path, 'integer', Validator::integer(...)),
-            'height' => Validator::required($size, 'height', $path, 'integer', Validator::integer(...)),
-        ];
-    }
-
-    /**
-     * As the type of `geolocation` in the protocol, with the `accuracy` of `verifyGeolocation()`: 0
-     * unless set.
-     *
-     * @return array{longitude: float, latitude: float, accuracy: float}
-     */
-    private static function geolocation(mixed $value, string $path): array
-    {
-        $position = Validator::object($value, $path);
-
-        return [
-            'longitude' => Validator::required($position, 'longitude', $path, 'float', Validator::float(...)),
-            'latitude' => Validator::required($position, 'latitude', $path, 'float', Validator::float(...)),
-            'accuracy' => Validator::optional($position, 'accuracy', $path, Validator::float(...)) ?? 0.0,
-        ];
-    }
-
-    /** @param  array{longitude: float, latitude: float, accuracy: float}|null  $geolocation */
-    private static function verifyGeolocation(?array $geolocation): void
-    {
-        match (true) {
-            $geolocation === null => null,
-            $geolocation['longitude'] < -180 || $geolocation['longitude'] > 180 => throw new BrowserException('geolocation.longitude: precondition -180 <= LONGITUDE <= 180 failed.'),
-            $geolocation['latitude'] < -90 || $geolocation['latitude'] > 90 => throw new BrowserException('geolocation.latitude: precondition -90 <= LATITUDE <= 90 failed.'),
-            $geolocation['accuracy'] < 0 => throw new BrowserException('geolocation.accuracy: precondition 0 <= ACCURACY failed.'),
-            default => null,
-        };
     }
 
     /** @return array<string, string> */
@@ -282,65 +391,6 @@ final class ContextOptions
             'size' => Validator::optional($video, 'size', $path, self::size(...)),
             'fps' => Validator::optional($video, 'fps', $path, Validator::integer(...)),
             'showActions' => Validator::optional($video, 'showActions', $path, self::showActions(...)),
-        ];
-    }
-
-    /** @return array<string, mixed> */
-    private static function showActions(mixed $value, string $path): array
-    {
-        $actions = Validator::object($value, $path);
-        $string = Validator::string(...);
-
-        return [
-            'duration' => Validator::optional($actions, 'duration', $path, Validator::float(...)),
-            'position' => Validator::optional($actions, 'position', $path, static fn (mixed $position, string $at): string => Validator::enum($position, $at, ['top-left', 'top', 'top-right', 'bottom-left', 'bottom', 'bottom-right'])),
-            'fontSize' => Validator::optional($actions, 'fontSize', $path, Validator::integer(...)),
-            'cursor' => Validator::optional($actions, 'cursor', $path, static fn (mixed $cursor, string $at): string => Validator::enum($cursor, $at, ['none', 'pointer'])),
-            'style' => Validator::optional($actions, 'style', $path, static function (mixed $style, string $at) use ($string): array {
-                $style = Validator::object($style, $at);
-
-                return [
-                    'point' => Validator::optional($style, 'point', $at, $string),
-                    'highlight' => Validator::optional($style, 'highlight', $at, $string),
-                    'title' => Validator::optional($style, 'title', $at, $string),
-                ];
-            }),
-        ];
-    }
-
-    /** @return array{name: string, source: string, contentScript: bool} */
-    private static function selectorEngine(mixed $value, string $path): array
-    {
-        $engine = Validator::object($value, $path);
-
-        return [
-            'name' => Validator::required($engine, 'name', $path, 'string', Validator::string(...)),
-            'source' => Validator::required($engine, 'source', $path, 'string', Validator::string(...)),
-            'contentScript' => Validator::optional($engine, 'contentScript', $path, Validator::boolean(...)) ?? false,
-        ];
-    }
-
-    /** @return array{name: string, value: string} */
-    private static function nameValue(mixed $value, string $path): array
-    {
-        $pair = Validator::object($value, $path);
-
-        return [
-            'name' => Validator::required($pair, 'name', $path, 'string', Validator::string(...)),
-            'value' => Validator::required($pair, 'value', $path, 'string', Validator::string(...)),
-        ];
-    }
-
-    /** @return array{username: string, password: string, origin: ?string, send: ?string} */
-    private static function httpCredentials(mixed $value, string $path): array
-    {
-        $credentials = Validator::object($value, $path);
-
-        return [
-            'username' => Validator::required($credentials, 'username', $path, 'string', Validator::string(...)),
-            'password' => Validator::required($credentials, 'password', $path, 'string', Validator::string(...)),
-            'origin' => Validator::optional($credentials, 'origin', $path, Validator::string(...)),
-            'send' => Validator::optional($credentials, 'send', $path, static fn (mixed $send, string $at): string => Validator::enum($send, $at, ['always', 'unauthorized'])),
         ];
     }
 
@@ -398,24 +448,6 @@ final class ContextOptions
             'server' => $scheme.'://'.$host.$port,
             'bypass' => $bypass === '' ? $proxy['bypass'] : implode(',', array_map(trim(...), explode(',', $bypass))),
         ];
-    }
-
-    /**
-     * As the type of `storageState` in the protocol: the cookies, the storage of each origin and the
-     * credentials of WebAuthn, each checked as in its order.
-     *
-     * @return array<string, list<mixed>>
-     */
-    private static function storageState(mixed $value, string $path): array
-    {
-        $state = Validator::object($value, $path);
-        $list = static fn (callable $item): Closure => static fn (mixed $entries, string $at): array => Validator::array($entries, $at, $item);
-
-        return array_filter([
-            'cookies' => Validator::optional($state, 'cookies', $path, $list(self::cookie(...))),
-            'origins' => Validator::optional($state, 'origins', $path, $list(self::originStorage(...))),
-            'credentials' => Validator::optional($state, 'credentials', $path, $list(self::virtualCredential(...))),
-        ], static fn (?array $field): bool => $field !== null);
     }
 
     /**

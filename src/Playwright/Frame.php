@@ -22,6 +22,7 @@ use SorgeIt\PestPluginBrowserCdp\Cdp\Connection;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\BrowserException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\GoneException;
 use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
+use stdClass;
 use Throwable;
 
 /**
@@ -35,6 +36,15 @@ final class Frame
 {
     /** The errors of the browser for a call whose document a navigation replaced. */
     public const string DOCUMENT_LEFT = '/Inspected target navigated or closed|Execution context was destroyed|Cannot find context with specified id|Could not find object with given id/';
+
+    /** The error of Playwright for a value of the page that another world holds. */
+    public const string OTHER_WORLD = 'JSHandles can be evaluated only in the context they were created!';
+
+    /** The error of Playwright for an element of another document. */
+    public const string OTHER_DOCUMENT = 'Unable to adopt element handle from a different document';
+
+    /** The name of the world that `call()` runs in. */
+    public const string ISOLATED_WORLD = '__pest_browser_cdp';
 
     /** The load states of Playwright and the lifecycle events of Chrome that mark them. */
     private const array LOAD_STATES = [
@@ -62,7 +72,7 @@ final class Frame
      * size of the content box.
      */
     private const string OWNER_POINT = <<<'JS'
-        function (x, y, action, scroll) {
+        function (x, y, action, scroll, guarded) {
             const style = getComputedStyle(this);
             const at = () => {
                 const box = this.getBoundingClientRect();
@@ -87,6 +97,29 @@ final class Frame
             if (scroll) {
                 const { x: left, y: top } = at();
                 window.scrollBy({ left: centre(left, 0, innerWidth), top: centre(top, 0, innerHeight), behavior: 'instant' });
+            }
+
+            // Chrome finds the process for an event in the last picture of the page, so the page can
+            // get the events for an `iframe` that has just come into view. It must not see them.
+            globalThis.__cdpGuard?.end();
+            delete globalThis.__cdpGuard;
+
+            if (guarded) {
+                const types = action === 'hover'
+                    ? ['mousemove']
+                    : ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu', 'touchstart', 'touchend', 'touchcancel'];
+                const guard = { missed: false };
+                const listener = (event) => {
+                    if (event.isTrusted && event.composedPath()[0] === this) {
+                        guard.missed = true;
+                        event.preventDefault();
+                        event.stopImmediatePropagation();
+                    }
+                };
+
+                types.forEach((type) => window.addEventListener(type, listener, { capture: true, passive: false }));
+                guard.end = () => types.forEach((type) => window.removeEventListener(type, listener, { capture: true }));
+                globalThis.__cdpGuard = guard;
             }
 
             for (let element = this; element; element = element.parentElement ?? element.getRootNode().host) {
@@ -195,7 +228,7 @@ final class Frame
 
         for ($round = 0; $round < 2 && $pending !== []; $round++) {
             $worlds = self::settle($pending, $results, $deadline, static fn (self $frame): ?array => $frame->isolatedWorld === null
-                ? ['Page.createIsolatedWorld', ['frameId' => $frame->id(), 'worldName' => '__pest_browser_cdp']]
+                ? ['Page.createIsolatedWorld', ['frameId' => $frame->id(), 'worldName' => self::ISOLATED_WORLD]]
                 : null);
 
             foreach ($worlds as $index => $world) {
@@ -234,6 +267,12 @@ final class Frame
         return array_map(static fn (self $frame): mixed => $results[spl_object_id($frame)] ?? null, $frames);
     }
 
+    /** Whether the frame is the main one of its page or one of another site, each with a session. */
+    public function ownsSession(): bool
+    {
+        return $this === $this->frames->main() || $this->frames->ownsSession($this->id());
+    }
+
     public function id(): string
     {
         return $this->id ?? $this->main()->getFrameId();
@@ -242,6 +281,23 @@ final class Frame
     public function url(): string
     {
         return $this->url;
+    }
+
+    public function name(): string
+    {
+        return $this->frames->name($this->id());
+    }
+
+    /** The frame whose document holds the `iframe` of this one; null for the main frame. */
+    public function parent(): ?self
+    {
+        return $this->parent;
+    }
+
+    /** The number that a reference of an ARIA snapshot names the frame by; see `FrameManager::numbered()`. */
+    public function number(): int
+    {
+        return $this->id === null ? 0 : $this->frames->number($this->id);
     }
 
     /**
@@ -253,6 +309,26 @@ final class Frame
         if ($context === null || $context === $this->isolatedWorld) {
             $this->isolatedWorld = null;
         }
+    }
+
+    /** The name of the document whose objects the frame holds now; null for the first empty one of the tab. */
+    public function document(): ?string
+    {
+        return $this->frames->document($this->id ?? '');
+    }
+
+    /** Fails as Playwright for an object of another document than the one that the frame holds now. */
+    public function assertDocument(?string $document): void
+    {
+        if ($this->document() !== $document) {
+            throw $this->left();
+        }
+    }
+
+    /** The error of Playwright for an object that is gone with its document. */
+    public function left(?BrowserException $browserException = null): BrowserException
+    {
+        return new BrowserException(sprintf('Execution context was destroyed, most likely because of a navigation. The page is at %s.', $this->url), previous: $browserException);
     }
 
     /** The page crashed: from now on each call and each wait fails at once. */
@@ -289,9 +365,10 @@ final class Frame
         $this->navigation(sprintf('The event `%s`', $waitUntil), $waitUntil === 'commit' ? null : self::LOAD_STATES[$waitUntil], $timeout, fn (int $timeout): ?string => $this->navigate($url, $referer, $timeout));
     }
 
-    public function reload(): void
+    /** @param  string  $waitUntil  a load state of Playwright */
+    public function reload(string $waitUntil = 'load'): void
     {
-        $this->navigation('The event `load` after the reload', 'load', Defaults::callTimeout(), function (int $timeout): false {
+        $this->navigation(sprintf('The event `%s` after the reload', $waitUntil), $this->lifecycleEvent($waitUntil), Defaults::callTimeout(), function (int $timeout): false {
             $this->send('Page.reload', [], $timeout);
 
             // The answer of a reload has no loader: the next new document is its own.
@@ -299,10 +376,14 @@ final class Frame
         });
     }
 
-    /** Writes the HTML as the document of the frame and waits for its `load`; the URL stays. */
-    public function setContent(string $html): void
+    /**
+     * Writes the HTML as the document of the frame and waits for its load state; the URL stays.
+     *
+     * @param  string  $waitUntil  a load state of Playwright, or `commit`, which waits for nothing
+     */
+    public function setContent(string $html, string $waitUntil = 'load'): void
     {
-        $this->navigation('The event `load` after setContent()', 'load', Defaults::callTimeout(), function () use ($html): false {
+        $this->navigation(sprintf('The event `%s` after setContent()', $waitUntil), self::LOAD_STATES[$waitUntil] ?? null, Defaults::callTimeout(), function () use ($html): false {
             $this->call(self::SET_CONTENT, [$html]);
 
             // `document.open()` sends the lifecycle event `init`, as a new document does.
@@ -311,15 +392,15 @@ final class Frame
     }
 
     /** Goes to the entry before the current one in the history; see `go()`. */
-    public function back(): void
+    public function back(string $waitUntil = 'load'): void
     {
-        $this->go(-1, 'back()');
+        $this->go(-1, 'back()', $waitUntil);
     }
 
     /** Goes to the entry after the current one in the history; see `go()`. */
-    public function forward(): void
+    public function forward(string $waitUntil = 'load'): void
     {
-        $this->go(1, 'forward()');
+        $this->go(1, 'forward()', $waitUntil);
     }
 
     /**
@@ -462,40 +543,13 @@ final class Frame
 
     /**
      * Calls the function in the isolated world, which sees the elements of the page but not its
-     * globals, or where the page runs. It goes there once per document; where the page runs, a
-     * handle holds it and no global of the page does.
+     * globals. It goes there once per document.
      *
      * @param  list<mixed>  $arguments
-     * @param  bool  $isolated  false for the world where the page runs
      */
-    public function call(string $function, array $arguments = [], bool $isolated = true): mixed
+    public function call(string $function, array $arguments = []): mixed
     {
         $name = '__pest_browser_cdp_'.hash('xxh3', $function);
-
-        if (! $isolated) {
-            $params = fn (): array => [
-                'functionDeclaration' => 'function (...args) { return this(...args); }',
-                'objectId' => $this->handles[$name] ??= $this->handle(sprintf('(%s)', trim($function))),
-                'arguments' => array_map(static fn (mixed $argument): array => ['value' => $argument], $arguments),
-                'awaitPromise' => true,
-                'returnByValue' => true,
-                'userGesture' => true,
-            ];
-
-            try {
-                return $this->value($this->send('Runtime.callFunctionOn', $params()));
-            } catch (BrowserException $browserException) {
-                // A new document came since the handle was made: its world holds nothing yet.
-                if (! str_contains($browserException->getMessage(), 'Cannot find context with specified id')) {
-                    throw $browserException;
-                }
-
-                unset($this->handles[$name]);
-
-                return $this->value($this->send('Runtime.callFunctionOn', $params()));
-            }
-        }
-
         $encoded = array_map(static fn (mixed $argument): string => json_encode($argument, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $arguments);
         $invocation = sprintf('%s(%s)', $name, implode(', ', $encoded));
 
@@ -515,6 +569,54 @@ final class Frame
 
             return $this->evaluateRaw($invocation, isolated: true);
         }
+    }
+
+    /**
+     * Calls the function where the page runs, with arguments that may be objects of the page. It
+     * goes there once per document, in a handle and not in a global of the page.
+     *
+     * @param  list<array<string, mixed>>  $arguments  each a `CallArgument` of CDP
+     * @param  bool  $byValue  false for an object of the page as the answer
+     * @return array<array-key, mixed> the `RemoteObject` of the answer
+     */
+    public function callWithObjects(string $function, array $arguments, bool $byValue = true): array
+    {
+        $name = '__pest_browser_cdp_'.hash('xxh3', $function);
+        $params = fn (): array => [
+            'functionDeclaration' => 'function (...args) { return this(...args); }',
+            'objectId' => $this->handles[$name] ??= $this->handle(sprintf('(%s)', trim($function))),
+            'arguments' => $this->callArguments($arguments),
+            'awaitPromise' => true,
+            'returnByValue' => $byValue,
+            'userGesture' => true,
+        ];
+
+        try {
+            return Script::remote($this->send('Runtime.callFunctionOn', $params()), $this->url);
+        } catch (BrowserException $browserException) {
+            // A new document came since the handle was made: its world holds nothing yet.
+            if (! str_contains($browserException->getMessage(), 'Cannot find context with specified id')) {
+                throw $browserException;
+            }
+
+            unset($this->handles[$name]);
+
+            return Script::remote($this->send('Runtime.callFunctionOn', $params()), $this->url);
+        }
+    }
+
+    /**
+     * Keeps the objects in the isolated world for the next call of the engine there.
+     *
+     * @param  list<array<string, mixed>>  $objects  each a `CallArgument` of CDP
+     */
+    public function keepObjects(array $objects): void
+    {
+        $this->send('Runtime.callFunctionOn', [
+            'functionDeclaration' => 'function (...objects) { globalThis.__cdpObjects = objects; }',
+            'executionContextId' => $this->isolatedWorld(),
+            'arguments' => $this->callArguments($objects),
+        ]);
     }
 
     /**
@@ -595,6 +697,78 @@ final class Frame
         return is_string($id) ? $id : throw new BrowserException(sprintf('The page %s gave no object for the call.', $this->url));
     }
 
+    /**
+     * The `RemoteObject` of the property `value` of the object.
+     *
+     * @return array<array-key, mixed>
+     */
+    public function read(string $object): array
+    {
+        return Script::remote($this->sendFor($object, 'Runtime.callFunctionOn', ['functionDeclaration' => 'function () { return this.value; }']), $this->url);
+    }
+
+    /**
+     * Calls the function on the object without a wait, also from inside an event listener.
+     *
+     * @param  Closure(mixed): void  $callback  gets the value once a read has the answer, null for a failure
+     */
+    public function callLater(string $object, string $function, Closure $callback): void
+    {
+        try {
+            $session = $this->session('A call');
+            $connection = $session->getConnection();
+            assert($connection instanceof Connection);
+            $connection->sendWithCallback($session, new Message('Runtime.callFunctionOn', ['objectId' => $object, 'functionDeclaration' => $function, 'returnByValue' => true]), static function (?array $answer) use ($callback): void {
+                $callback(self::at($answer, 'result', 'value'));
+            });
+        } catch (CommunicationException|GoneException|TargetDestroyed) {
+            // The listener reads the last events of a page or a browser that has gone.
+            $callback(null);
+        }
+    }
+
+    /**
+     * The own properties of the object that have a value, so none with a getter.
+     *
+     * @param  bool  $all  false for those that are enumerable
+     * @return array<array-key, array<array-key, mixed>> the `RemoteObject` of each value by the name of its property
+     */
+    public function properties(string $object, bool $all = true): array
+    {
+        return Script::properties($this->sendFor($object, 'Runtime.getProperties', ['ownProperties' => true]), $all);
+    }
+
+    /**
+     * A handle of the element in a world of this frame, as `_adoptElementHandle()` of Playwright.
+     *
+     * @param  self  $from  the frame of the handle
+     * @param  bool  $isolated  false for the world where the page runs
+     */
+    public function adopt(string $object, self $from, bool $isolated): string
+    {
+        return $this->resolveNode(self::at($from->sendFor($object, 'DOM.describeNode'), 'node', 'backendNodeId'), $isolated, $from);
+    }
+
+    /**
+     * The frame around this one and a handle in its isolated world of the `iframe` of this one, as
+     * `getFrameElement()` of Playwright.
+     *
+     * @return array{self, string}
+     */
+    public function owner(): array
+    {
+        $gone = 'Frame has been detached.';
+        $parent = $this->parent ?? throw new BrowserException($gone);
+
+        try {
+            $owner = $parent->send('DOM.getFrameOwner', ['frameId' => $this->id()]);
+        } catch (BrowserException $browserException) {
+            throw new BrowserException($gone, previous: $browserException);
+        }
+
+        return [$parent, $parent->resolveNode($owner['backendNodeId'] ?? null, true, $parent)];
+    }
+
     /** Lets the browser drop the object of the handle, as Playwright without a wait for the answer. */
     public function release(string $object): void
     {
@@ -637,6 +811,43 @@ final class Frame
     }
 
     /**
+     * Gives the field that the last call of the engine in this frame kept the files of the paths, as
+     * `DOM.setFileInputFiles` in Playwright. The browser reads a directory after the call, so its
+     * `input` ends the wait.
+     *
+     * @param  list<string>  $paths
+     * @param  string|null  $function  the function of `call()` where the page runs that kept it, or null for the isolated world
+     */
+    public function setFiles(array $paths, bool $directory, ?string $function = null): void
+    {
+        [$handle] = $this->ownerHandles(1, $function);
+        $field = Call::string(is_array($handle['result'] ?? null) ? $handle['result'] : [], 'objectId');
+
+        try {
+            $input = $directory ? $this->sendFor($field, 'Runtime.callFunctionOn', [
+                'functionDeclaration' => 'function () { return { done: new Promise((resolve) => this.addEventListener("input", () => resolve(), { once: true })) }; }',
+                'objectGroup' => self::HANDLES,
+            ]) : null;
+            $this->sendFor($field, 'DOM.setFileInputFiles', ['files' => $paths]);
+            $done = self::at($input, 'result', 'objectId');
+
+            if (is_string($done)) {
+                try {
+                    $this->callOn($done, 'function () { return this.done; }');
+                } catch (BrowserException|GoneException) {
+                    // As Playwright: the field has the files when its event ends the document.
+                }
+            }
+        } finally {
+            try {
+                $this->send('Runtime.releaseObjectGroup', ['objectGroup' => self::HANDLES]);
+            } catch (BrowserException|GoneException) {
+                // The event removed the frame, and the handles with it.
+            }
+        }
+    }
+
+    /**
      * The border box of the element in the viewport of the page, or null for an element that has none
      * or is gone. In a frame of another site, `boundingBox()` of Playwright leaves out the border and
      * the padding of the `iframe`; this one counts them.
@@ -670,7 +881,7 @@ final class Frame
     /** As `getOwnerFrame()` of Playwright: the frame whose document holds the element. */
     public function ownerFrame(string $object): ?self
     {
-        $root = self::at($this->sendFor($object, 'Runtime.callFunctionOn', ['functionDeclaration' => 'function () { return this.ownerDocument.documentElement; }', 'objectGroup' => self::HANDLES]), 'result', 'objectId');
+        $root = self::at($this->sendFor($object, 'Runtime.callFunctionOn', ['functionDeclaration' => 'function () { return (this.ownerDocument ?? this).documentElement; }', 'objectGroup' => self::HANDLES]), 'result', 'objectId');
 
         try {
             // A document that a script made or emptied has no root element.
@@ -781,14 +992,15 @@ final class Frame
      * transform skips the check, and the content box on the page moves the point.
      *
      * @param  bool  $scroll  whether each parent scrolls the point into view
+     * @param  bool  $guard  whether the parents look for events that `missed()` tells of
      * @return array{float, float}|string
      */
-    public function pointOnPage(float $x, float $y, string $action, bool $check, bool $scroll = true): array|string
+    public function pointOnPage(float $x, float $y, string $action, bool $check, bool $scroll = true, bool $guard = false): array|string
     {
         $blocked = null;
 
         for ($frame = $this; $frame->parent instanceof self;) {
-            $point = $frame->ownerCall($frame->parent, self::OWNER_POINT, [$x, $y, $action, $scroll]);
+            $point = $frame->ownerCall($frame->parent, self::OWNER_POINT, [$x, $y, $action, $scroll, $guard && $this->frames->ownsSession((string) $frame->id)]);
 
             if (self::at($point, 'transformed') === true) {
                 [$x, $y, $frame] = $frame->throughTransform($x, $y, $point);
@@ -804,6 +1016,25 @@ final class Frame
         }
 
         return $blocked ?? [$x, $y];
+    }
+
+    /** Whether a document around this frame got the events at the last point of `pointOnPage()`. */
+    public function missed(): bool
+    {
+        return array_any($this->aroundSessions(), static fn (self $frame): bool => $frame->evaluateRaw('globalThis.__cdpGuard?.missed ?? false', true) === true);
+    }
+
+    /** Ends the look for events of `pointOnPage()`, without a wait for a page that may not answer. */
+    public function unguard(): void
+    {
+        foreach ($this->aroundSessions() as $frame) {
+            if ($frame->isolatedWorld !== null) {
+                $session = $frame->session('A call');
+                $connection = $session->getConnection();
+                assert($connection instanceof Connection);
+                $connection->sendWithoutAnswer($session, new Message('Runtime.evaluate', ['expression' => 'globalThis.__cdpGuard?.end()', 'contextId' => $frame->isolatedWorld]));
+            }
+        }
     }
 
     /**
@@ -934,6 +1165,26 @@ final class Frame
     }
 
     /**
+     * The event of Chrome for the load state. A reload and a step in the history give their answer
+     * before the commit of the document, which `init` marks.
+     */
+    private function lifecycleEvent(string $waitUntil): string
+    {
+        return self::LOAD_STATES[$waitUntil] ?? 'init';
+    }
+
+    /**
+     * The arguments as CDP takes them, where `undefined` is an empty object.
+     *
+     * @param  list<array<string, mixed>>  $arguments
+     * @return list<array<string, mixed>|stdClass>
+     */
+    private function callArguments(array $arguments): array
+    {
+        return array_map(static fn (array $argument): array|stdClass => $argument === [] ? new stdClass : $argument, $arguments);
+    }
+
+    /**
      * Reads no answer: Chrome may hold it until the commit of a navigation.
      *
      * @param  list<array{string, array<string, mixed>}>  $calls  the method and the parameters of each
@@ -957,9 +1208,9 @@ final class Frame
      * it returns at once. One timeout covers the read of the history, the step and the wait. After
      * a failure, the messages name the URL that the events of the page last gave.
      */
-    private function go(int $delta, string $call): void
+    private function go(int $delta, string $call, string $waitUntil): void
     {
-        $what = sprintf('The event `load` after %s', $call);
+        $what = sprintf('The event `%s` after %s', $waitUntil, $call);
         $timeout = Defaults::callTimeout();
         $deadline = hrtime(true) + $timeout * 1_000_000;
         $history = $this->sendWithin($what, 'Page.getNavigationHistory', [], $timeout, $deadline);
@@ -977,7 +1228,7 @@ final class Frame
         $this->url = $entry['url'];
 
         try {
-            $this->navigation($what, 'load', $timeout, function () use ($what, $id, $timeout, $deadline): false {
+            $this->navigation($what, $this->lifecycleEvent($waitUntil), $timeout, function () use ($what, $id, $timeout, $deadline): false {
                 $this->steps++;
                 $this->sendWithin($what, 'Page.navigateToHistoryEntry', ['entryId' => $id], $timeout, $deadline);
 
@@ -1122,12 +1373,23 @@ final class Frame
     /** @return string|null the loader of the navigation; null for one inside the document, which has none */
     private function navigate(string $url, ?string $referer, int $timeout): ?string
     {
+        $deadline = hrtime(true) + $timeout * 1_000_000;
+
         // The session of the page, not that of the frame: Chrome does not answer on the session of
         // a frame of another site that the navigation brings into the process of the page.
         try {
             $result = $this->frames->main()->send('Page.navigate', ['url' => $url, 'referrerPolicy' => 'unsafeUrl', ...($referer === null ? [] : ['referrer' => $referer]), ...($this->id === null ? [] : ['frameId' => $this->id])], $timeout);
         } catch (TimeoutException $timeoutException) {
             throw TimeoutException::waiting('The navigation', $url, $timeout, $timeoutException);
+        }
+
+        $loader = is_string($result['loaderId'] ?? null) ? $result['loaderId'] : '';
+
+        // The test sent the navigation to another URL.
+        while (($result['errorText'] ?? null) === 'net::ERR_ABORTED' && is_string($this->frames->redirected($loader))) {
+            $this->waitUntil('The navigation', fn (): bool => $this->frames->redirectAnswer($loader) !== null, $deadline, $timeout);
+            [$url, $result] = [$this->frames->redirected($loader) ?? $url, $this->frames->redirectAnswer($loader) ?? []];
+            $loader = is_string($result['loaderId'] ?? null) ? $result['loaderId'] : '';
         }
 
         if (($result['isDownload'] ?? null) === true) {
@@ -1205,12 +1467,6 @@ final class Frame
         }
     }
 
-    /** The error of Playwright for an object that is gone with its document. */
-    private function left(?BrowserException $browserException = null): BrowserException
-    {
-        return new BrowserException(sprintf('Execution context was destroyed, most likely because of a navigation. The page is at %s.', $this->url), previous: $browserException);
-    }
-
     /**
      * The isolated world of the current document, made at the first call that needs it. Its DOM
      * is the one of the page; its globals, such as `requestAnimationFrame`, are its own.
@@ -1218,7 +1474,7 @@ final class Frame
     private function isolatedWorld(): int
     {
         if ($this->isolatedWorld === null) {
-            $result = $this->send('Page.createIsolatedWorld', ['frameId' => $this->id(), 'worldName' => '__pest_browser_cdp']);
+            $result = $this->send('Page.createIsolatedWorld', ['frameId' => $this->id(), 'worldName' => self::ISOLATED_WORLD]);
             $id = $result['executionContextId'] ?? null;
             $this->isolatedWorld = is_int($id) ? $id : throw new BrowserException(sprintf('The browser made no isolated world in %s.', $this->url));
             $this->defined = [];
@@ -1265,6 +1521,24 @@ final class Frame
             $corner(1) + $across * ($corner(3) - $corner(1)) + $down * ($corner(7) - $corner(1)),
             $parent->root(),
         ];
+    }
+
+    /**
+     * The parent of each frame with a session of its own, from this one up.
+     *
+     * @return list<self>
+     */
+    private function aroundSessions(): array
+    {
+        $around = [];
+
+        for ($frame = $this; $frame->parent instanceof self; $frame = $frame->parent) {
+            if ($this->frames->ownsSession((string) $frame->id)) {
+                $around[] = $frame->parent;
+            }
+        }
+
+        return $around;
     }
 
     /** The frame that runs the session of this one: the main frame, or one of another site. */
@@ -1345,15 +1619,30 @@ final class Frame
      */
     private function value(array $result): mixed
     {
-        $exception = $result['exceptionDetails'] ?? null;
+        return Script::remote($result, $this->url)['value'] ?? null;
+    }
 
-        if (is_array($exception)) {
-            throw new BrowserException(sprintf('The script failed on %s: %s', $this->url, $this->thrown($exception)));
+    /**
+     * A handle of the node in a world of this frame, which must hold its document.
+     *
+     * @param  self  $from  the frame whose session gave the node
+     */
+    private function resolveNode(mixed $node, bool $isolated, self $from): string
+    {
+        // Without a world, Chrome takes the one where the page of the node runs.
+        $world = match (true) {
+            $isolated => $this->isolatedWorld(),
+            $this->id === null => $this->frames->world($this->id()),
+            default => $this->mainWorld(),
+        };
+
+        try {
+            $object = $from->send('DOM.resolveNode', ['backendNodeId' => $node, ...($world === null ? [] : ['executionContextId' => $world])]);
+        } catch (BrowserException $browserException) {
+            throw new BrowserException(self::OTHER_DOCUMENT, previous: $browserException);
         }
 
-        $remote = $result['result'] ?? null;
-
-        return is_array($remote) ? ($remote['value'] ?? null) : null;
+        return Call::string(is_array($object['object'] ?? null) ? $object['object'] : [], 'objectId');
     }
 
     /**
@@ -1364,22 +1653,6 @@ final class Frame
     {
         $this->evaluateRaw(sprintf('globalThis.%s = (%s); undefined', $name, trim($function)), isolated: true);
         $this->defined[$name] = true;
-    }
-
-    /** @param  array<array-key, mixed>  $details  `exceptionDetails` of CDP */
-    private function thrown(array $details): string
-    {
-        $exception = $details['exception'] ?? null;
-
-        if (is_array($exception) && is_string($exception['description'] ?? null)) {
-            return $exception['description'];
-        }
-
-        if (is_array($exception) && array_key_exists('value', $exception)) {
-            return 'Uncaught '.json_encode($exception['value'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        }
-
-        return is_string($details['text'] ?? null) ? $details['text'] : 'Uncaught';
     }
 
     /**

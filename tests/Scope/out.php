@@ -3,7 +3,6 @@
 declare(strict_types=1);
 
 use Illuminate\Support\ServiceProvider;
-use PHPUnit\Framework\ExpectationFailedException;
 use SorgeIt\CdpBrowserInstaller\CommandLine;
 use SorgeIt\CdpBrowserInstaller\Installer;
 use SorgeIt\CdpBrowserInstaller\InstallerException;
@@ -180,23 +179,9 @@ return [
         },
     ],
     [
-        'row' => 'Any other call of `Playwright\Client`',
-        'finds' => static function (): array {
-            $found = array_values(array_diff(get_class_methods(Client::class), ['instance', 'execute']));
-
-            foreach (['click', 'clockPauseAt'] as $method) {
-                try {
-                    iterator_to_array(Client::instance()->execute('page@none', $method));
-                    $found[] = $method.' runs';
-                } catch (NotImplementedException) {
-                    continue;
-                } catch (ExpectationFailedException $expectationFailedException) {
-                    $found[] = $method.' fails with: '.$expectationFailedException->getMessage();
-                }
-            }
-
-            return $found;
-        },
+        'row' => 'Any other class of the protocol of `Playwright\Client`',
+        // A method of the protocol needs a page to call: `ClientTest` calls one of each object.
+        'finds' => static fn (): array => array_values(array_diff(get_class_methods(Client::class), ['instance', 'execute'])),
     ],
     [
         'row' => 'The other methods of `Execution`, and `PlaywrightNotInstalledException`',
@@ -211,14 +196,6 @@ return [
     [
         'row' => 'The option `clientCertificates` of `visit()`',
         'finds' => static fn (): array => $refusedOption('clientCertificates', [['origin' => 'https://example.test', 'cert' => 'Y2VydA==', 'key' => 'a2V5']]),
-    ],
-    [
-        'row' => 'The option `recordVideo` of `visit()`',
-        'finds' => static fn (): array => $refusedOption('recordVideo', ['dir' => '/videos']),
-    ],
-    [
-        'row' => 'The engine `aria-template=`',
-        'none' => 'The engine would live in the JavaScript of the locator; EngineTest checks in a page that a selector with it throws.',
     ],
     [
         'row' => 'A pin file other than `.chrome-version`',

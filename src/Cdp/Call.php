@@ -73,6 +73,12 @@ final class Call
         return $results;
     }
 
+    /** @param  array<string, mixed>  $params */
+    public static function notify(Session $session, string $method, array $params): void
+    {
+        self::abandon(self::post($session, $method, $params));
+    }
+
     /**
      * Sends each call on its own channel, then waits for every answer until one deadline, as
      * Playwright evaluates in each frame in parallel. A failure fails only its own call; a call
@@ -148,6 +154,37 @@ final class Call
         }
 
         return $value;
+    }
+
+    /**
+     * Reads what the browser tells until the condition holds, within the timeout.
+     *
+     * @param  string  $where  the URL or the file, for the message
+     * @param  Closure(): bool  $done
+     * @param  int|null  $timeout  milliseconds; the call timeout of `Playwright` if null
+     */
+    public static function waitUntil(ChromePhpConnection $connection, string $what, string $where, Closure $done, ?int $timeout = null): void
+    {
+        $timeout ??= Defaults::callTimeout();
+        $deadline = hrtime(true) + $timeout * 1_000_000;
+
+        self::guarded($connection, $what, static function () use ($connection, $what, $where, $done, $timeout, $deadline): void {
+            while (true) {
+                $connection->readData();
+
+                if ($done()) {
+                    return;
+                }
+
+                $left = $deadline - hrtime(true);
+
+                if ($left <= 0) {
+                    throw TimeoutException::waiting($what, $where, $timeout);
+                }
+
+                $connection->waitForData(min($left / 1e9, 0.05));
+            }
+        });
     }
 
     /** @param  array<string, mixed>  $params */
@@ -232,7 +269,7 @@ final class Call
                 throw new LimitException(sprintf('%s failed: %s', $method, $response->getErrorMessage()));
             }
 
-            throw new BrowserException(sprintf('%s failed: %s', $method, $response->getErrorMessage()));
+            throw new BrowserException(sprintf('%s failed: %s', $method, $response->getErrorMessage()), answer: $response->getErrorMessage(false));
         }
 
         $result = $response->getData()['result'] ?? [];

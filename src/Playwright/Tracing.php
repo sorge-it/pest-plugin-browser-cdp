@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace SorgeIt\PestPluginBrowserCdp\Playwright;
 
 use Closure;
+use Fiber;
 use HeadlessChromium\Communication\Session;
 use RuntimeException;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Quietly;
@@ -23,6 +24,7 @@ use SplFileInfo;
 use SplFileObject;
 use stdClass;
 use Throwable;
+use WeakReference;
 
 /**
  * The trace of a context in the format 10 of Playwright, as `tracing.ts` 1.65.1 records it with a
@@ -30,6 +32,8 @@ use Throwable;
  * the DOM of each frame around each call, and the requests.
  *
  * Public API are the methods that `Tracing` of pest-plugin-browser 5.3.0 has.
+ *
+ * @phpstan-import-type Message from PageLog
  */
 final class Tracing
 {
@@ -58,16 +62,27 @@ final class Tracing
      * for the element (`isAutoWaiting`) and so have a snapshot before the call too.
      */
     private const array INPUT = [
-        'ElementHandle.tap' => true, 'Frame.dblclick' => true,
-        'Frame.check' => true, 'Frame.click' => true, 'Frame.dragAndDrop' => true, 'Frame.fill' => true,
+        'ElementHandle.check' => true, 'ElementHandle.click' => true, 'ElementHandle.dblclick' => true, 'ElementHandle.fill' => true,
+        'ElementHandle.hover' => true, 'ElementHandle.press' => true, 'ElementHandle.selectOption' => true, 'ElementHandle.setInputFiles' => true,
+        'ElementHandle.tap' => true, 'ElementHandle.type' => true, 'ElementHandle.uncheck' => true, 'Frame.dblclick' => true,
+        'Frame.check' => true, 'Frame.click' => true, 'Frame.dragAndDrop' => true, 'Frame.drop' => true, 'Frame.fill' => true,
         'Frame.hover' => true, 'Frame.press' => true, 'Frame.selectOption' => true, 'Frame.setInputFiles' => true,
-        'Frame.type' => true, 'Frame.uncheck' => true, 'Page.keyboardDown' => false, 'Page.keyboardUp' => false,
+        'Frame.tap' => true, 'Frame.type' => true, 'Frame.uncheck' => true, 'Page.keyboardDown' => false, 'Page.keyboardUp' => false,
         'Page.keyboardInsertText' => false, 'Page.keyboardType' => false, 'Page.keyboardPress' => false,
         'Page.mouseMove' => false, 'Page.mouseDown' => false, 'Page.mouseUp' => false, 'Page.mouseClick' => false,
+        'Page.mouseWheel' => false, 'Page.touchscreenTap' => false,
     ];
 
     /** The methods without the flag `snapshot` in `protocolMetainfo.ts`. */
-    private const array WITHOUT_SNAPSHOT = ['ElementHandle.contentFrame', 'ElementHandle.ownerFrame', 'Frame.title', 'JSHandle.jsonValue', 'Page.close', 'Tracing.tracingGroup'];
+    private const array WITHOUT_SNAPSHOT = [
+        'ElementHandle.contentFrame', 'ElementHandle.getProperty', 'ElementHandle.getPropertyList', 'ElementHandle.jsonValue', 'ElementHandle.ownerFrame',
+        'Frame.ariaSnapshot', 'Frame.ariaSnapshotJSON', 'Frame.frameElement', 'Frame.title', 'Frame.webmcpCallTool', 'Frame.webmcpTools',
+        'JSHandle.getProperty', 'JSHandle.getPropertyList', 'JSHandle.jsonValue', 'Page.addInitScript', 'Page.bringToFront',
+        'Page.clearConsoleMessages', 'Page.clearPageErrors', 'Page.close', 'Page.consoleMessages', 'Page.hideHighlight', 'Page.pageErrors', 'Page.pdf',
+        'Page.requestGC', 'Page.runBeforeUnload', 'Page.setExtraHTTPHeaders', 'Page.startCSSCoverage', 'Page.startJSCoverage', 'Page.stopCSSCoverage',
+        'Page.stopJSCoverage', 'Page.webStorageClear', 'Page.webStorageGetItem', 'Page.webStorageItems', 'Page.webStorageRemoveItem',
+        'Page.webStorageSetItem', 'Tracing.tracingGroup',
+    ];
 
     /**
      * As `_captureFrameSnapshot()`: the streamer of `snapshotter.js` in the frame, from its first
@@ -176,9 +191,16 @@ final class Tracing
     /**
      * The page of the call that runs, the name of its method, and its deadline of `hrtime(true)`.
      *
-     * @var array{Page, string, int}|null
+     * @var array{?Page, string, int}|null
      */
     private ?array $running = null;
+
+    /**
+     * Where the call runs: `Events` suspends it for the test to answer an event.
+     *
+     * @var WeakReference<object>|null weak, so a call that the test leaves ends at once
+     */
+    private ?WeakReference $fiber = null;
 
     /**
      * The frames of PHP of each call and group, by its id.
@@ -333,25 +355,32 @@ final class Tracing
      *
      * @template T
      *
-     * @param  Page  $page  the page of the call
+     * @param  Page|null  $page  the page of the call; null for a call without a snapshot, such as one to a context
      * @param  string  $class  the class of the protocol, such as `Frame`
      * @param  string  $method  the method of the protocol, such as `click`
      * @param  array<string, mixed>  $params  the parameters as 5.3.0 sends them
      * @param  Closure(): T  $call
      * @return T
      */
-    public function call(Page $page, string $class, string $method, array $params, Closure $call): mixed
+    public function call(?Page $page, string $class, string $method, array $params, Closure $call): mixed
     {
-        if ($this->path === null || $this->call !== null) {
+        // The answer to an event runs outside the call that waits for it, so it is an action too.
+        $outer = [$this->call, $this->running, $this->fiber];
+
+        if ($this->path === null || ($this->call !== null && $this->fiber?->get() === Fiber::getCurrent())) {
             return $call();
         }
 
         $timeout = $params['timeout'] ?? Defaults::callTimeout();
         $id = $this->begin(['class' => $class, 'method' => $method, 'params' => [...$params, 'timeout' => $timeout]]);
         $name = $class.'.'.$method;
-        $snapshot = ! in_array($name, self::WITHOUT_SNAPSHOT, true);
+        $snapshot = $page instanceof Page && ! in_array($name, self::WITHOUT_SNAPSHOT, true);
         $this->call = $id;
+        $fiber = Fiber::getCurrent();
+        $this->fiber = $fiber instanceof Fiber ? WeakReference::create($fiber) : null;
+        unset($fiber);
         $this->running = [$page, $name, hrtime(true) + (is_int($timeout) && $timeout > 0 ? $timeout : Defaults::NO_TIMEOUT) * 1_000_000];
+        $failure = null;
         $error = null;
 
         // As `_shouldCaptureAtPhase()`: before an action only if it waits for its element.
@@ -360,21 +389,23 @@ final class Tracing
         }
 
         try {
-            return $call();
+            $result = $call();
         } catch (Throwable $throwable) {
+            $failure = $throwable;
             $error = ['message' => $throwable->getMessage(), 'name' => $throwable instanceof TimeoutException ? 'TimeoutError' : 'Error'];
-
-            throw $throwable;
         } finally {
-            [$this->call, $this->running] = [null, null];
+            // PHP runs only this block of a call that the test leaves.
+            [$this->call, $this->running, $this->fiber] = $outer;
             $this->unthrottledUntil = $this->now() + self::UNTHROTTLE_DURATION;
             $this->append(['type' => 'after', 'callId' => $id, 'endTime' => $this->now(), ...($error === null ? [] : ['error' => $error])]);
-
-            // A call that timed out has waited for the page long enough.
-            if ($snapshot && ($error['name'] ?? null) !== 'TimeoutError') {
-                $this->snapshot($page, $id, 'after', hrtime(true) + self::AFTER_TIMEOUT * 1_000_000);
-            }
         }
+
+        // A call that timed out has waited for the page long enough.
+        if ($snapshot && ! $failure instanceof TimeoutException) {
+            $this->snapshot($page, $id, 'after', hrtime(true) + self::AFTER_TIMEOUT * 1_000_000);
+        }
+
+        return $failure instanceof Throwable ? throw $failure : $result;
     }
 
     /**
@@ -465,35 +496,21 @@ final class Tracing
         // The listeners stay on the page for the next trace of the context.
         if (! isset($this->heard[$page->guid()])) {
             $this->heard[$page->guid()] = true;
-            // An event after the end of the trace counts for nothing, and a frame gets no answer.
-            $page->frames()->on('Runtime.consoleAPICalled', function (array $params) use ($page): void {
+            // An event after the end of the trace counts for nothing.
+            $page->pageLog()->listen(function (array $message) use ($page): void {
                 if ($this->path !== null) {
-                    $this->console($page, $params);
+                    $this->console($page, $message);
                 }
-            });
-            $page->frames()->on('Runtime.exceptionThrown', function (array $params) use ($page): void {
+            }, function (array $error) use ($page): void {
                 if ($this->path !== null) {
-                    $this->pageError($page, $params);
-                }
-            });
-            $page->listen('Page.screencastFrame', function (array $params) use ($page): void {
-                if ($this->path !== null) {
-                    $this->frame($page, $params);
+                    $this->event('pageError', ['error' => ['error' => $error['error']], 'location' => $error['location']], $page);
                 }
             });
         }
 
-        // As `_startScreencast()`: the viewport scaled into 800 by 800 pixels, each side even.
-        /** @var array{width: int, height: int} $viewport */
-        $viewport = $this->options['viewport'] ?? ['width' => 800, 'height' => 600];
-        $scale = min(1, 800 / max($viewport['width'], $viewport['height'], 1));
-        $page->send('Page.startScreencast', [
-            'format' => 'jpeg',
-            'quality' => 90,
-            'maxWidth' => (int) floor($viewport['width'] * $scale) & ~1,
-            'maxHeight' => (int) floor($viewport['height'] * $scale) & ~1,
-            'maxFramesInFlight' => 5,
-        ]);
+        $page->context()->events()->screencast($page)?->startTrace(function (array $params) use ($page): void {
+            $this->frame($page, $params);
+        });
     }
 
     /**
@@ -501,7 +518,7 @@ final class Tracing
      *
      * @param  array<array-key, mixed>  $values
      */
-    private static function text(array $values, string $key): ?string
+    private function text(array $values, string $key): ?string
     {
         return is_string($values[$key] ?? null) ? $values[$key] : null;
     }
@@ -574,93 +591,31 @@ final class Tracing
     }
 
     /**
-     * A message of the console, as `_onConsoleMessage()`: each argument with its preview as
-     * `renderPreview()` of Playwright writes it, and with its value if it is a primitive.
+     * A message of the console, as `_onConsoleMessage()`.
      *
-     * @param  array<array-key, mixed>  $params  of `Runtime.consoleAPICalled`
+     * @param  Message  $message
      */
-    private function console(Page $page, array $params): void
+    private function console(Page $page, array $message): void
     {
-        $args = [];
-
-        foreach (is_array($params['args'] ?? null) ? $params['args'] : [] as $arg) {
-            $arg = is_array($arg) ? $arg : [];
-            $value = $arg['value'] ?? null;
-            $properties = is_array($arg['preview'] ?? null) && is_array($arg['preview']['properties'] ?? null) ? $arg['preview']['properties'] : null;
-            $preview = match (true) {
-                is_string($value) => $value,
-                array_key_exists('value', $arg) => (string) json_encode($value),
-                self::text($arg, 'description') === 'Object' && $properties !== null => '{'.implode(', ', array_map(static fn (mixed $property): string => is_array($property) ? self::text($property, 'name').': '.(self::text($property, 'value') ?? 'undefined') : '', $properties)).'}',
-                default => self::text($arg, 'description') ?? self::text($arg, 'type') ?? '',
-            };
-            $args[] = ['preview' => $preview, 'value' => $value];
-        }
-
-        $trace = is_array($params['stackTrace'] ?? null) ? $params['stackTrace'] : [];
-        $frames = is_array($trace['callFrames'] ?? null) ? $trace['callFrames'] : [];
-        $frame = is_array($frames[0] ?? null) ? $frames[0] : [];
-
         $this->append([
             'type' => 'console',
             'time' => $this->now(),
             'pageId' => $page->guid(),
-            'messageType' => self::text($params, 'type') ?? 'log',
-            'text' => implode(' ', array_column($args, 'preview')),
-            'args' => $args,
-            'location' => [
-                'url' => self::text($frame, 'url') ?? '',
-                'lineNumber' => is_int($frame['lineNumber'] ?? null) ? $frame['lineNumber'] : 0,
-                'columnNumber' => is_int($frame['columnNumber'] ?? null) ? $frame['columnNumber'] : 0,
-            ],
+            'messageType' => $message['type'],
+            'text' => $message['text'],
+            'args' => array_map(static fn (array $argument): array => ['preview' => $argument['preview'], 'value' => $argument['value']], $message['args']),
+            'location' => $message['location'],
         ]);
     }
 
     /**
-     * An error that reached the page, as `_onPageError()`.
-     *
-     * @param  array<array-key, mixed>  $params  of `Runtime.exceptionThrown`
-     */
-    private function pageError(Page $page, array $params): void
-    {
-        $details = is_array($params['exceptionDetails'] ?? null) ? $params['exceptionDetails'] : [];
-        $exception = is_array($details['exception'] ?? null) ? $details['exception'] : null;
-        $value = $exception['value'] ?? null;
-        // As `getExceptionMessage()`: a thrown value without a description, such as `throw 'boom'`,
-        // is its value, as `String()` of JavaScript writes it.
-        $text = $exception === null ? self::text($details, 'text') ?? '' : self::text($exception, 'description') ?? match (true) {
-            is_string($value) => $value,
-            array_key_exists('value', $exception) => (string) json_encode($value),
-            default => self::text($exception, 'unserializableValue') ?? 'undefined',
-        };
-        // As `exceptionToError()`: the lines before the stack are the name and the message.
-        $lines = explode("\n", $text);
-        $stackStart = array_find_key($lines, static fn (string $line): bool => str_starts_with($line, '    at'));
-        $named = implode("\n", array_slice($lines, 0, $stackStart));
-        $colon = strpos($named, ':');
-
-        $this->event('pageError', [
-            'error' => ['error' => [
-                'message' => $colon === false || $colon + 2 > strlen($named) ? $named : substr($named, $colon + 2),
-                'name' => $colon === false ? '' : substr($named, 0, $colon),
-                'stack' => $stackStart === null ? '' : $text,
-            ]],
-            'location' => [
-                'url' => self::text($details, 'url') ?? '',
-                'line' => is_int($details['lineNumber'] ?? null) ? $details['lineNumber'] : 0,
-                'column' => is_int($details['columnNumber'] ?? null) ? $details['columnNumber'] : 0,
-            ],
-        ], $page);
-    }
-
-    /**
      * A frame of the screencast, as `ScreencastTracingRecorder`: each frame near a call, else one in
-     * 200 ms. PHP has no timer to hold the answer, so it goes at once, and a frame in between drops.
+     * 200 ms. PHP has no timer to hold a frame, so one in between drops.
      *
      * @param  array<array-key, mixed>  $params  of `Page.screencastFrame`
      */
     private function frame(Page $page, array $params): void
     {
-        $page->notify('Page.screencastFrameAck', ['sessionId' => $params['sessionId'] ?? 0]);
         $now = $this->now();
 
         if ($now < $this->unthrottledUntil || $now >= $this->lastFrame + self::THROTTLED_RATE) {
@@ -678,7 +633,7 @@ final class Tracing
 
         // As `_appendResource()`: a second frame in the same millisecond keeps the first file. The
         // frame goes to disk at once, so a long test does not hold its screencast in memory.
-        if (! isset($this->resources[$file]) && Quietly::run(fn (): int|false => file_put_contents($this->directory.'/'.basename($file), (string) base64_decode(self::text($params, 'data') ?? '', true))) !== false) {
+        if (! isset($this->resources[$file]) && Quietly::run(fn (): int|false => file_put_contents($this->directory.'/'.basename($file), (string) base64_decode($this->text($params, 'data') ?? '', true))) !== false) {
             $this->resources[$file] = $this->directory.'/'.basename($file);
         }
 
@@ -756,18 +711,18 @@ final class Tracing
         foreach (is_array($data['resourceOverrides'] ?? null) ? $data['resourceOverrides'] : [] as $override) {
             $override = is_array($override) ? $override : [];
             $content = $override['content'] ?? null;
-            $overrides[] = ['url' => self::text($override, 'url') ?? '', ...(is_string($content) ? ['file' => $this->resource(sha1($content).'.css', $content)] : (is_int($content) ? ['ref' => $content] : []))];
+            $overrides[] = ['url' => $this->text($override, 'url') ?? '', ...(is_string($content) ? ['file' => $this->resource(sha1($content).'.css', $content)] : (is_int($content) ? ['ref' => $content] : []))];
         }
 
         $number = static fn (string $key): mixed => is_int($data[$key] ?? null) || is_float($data[$key] ?? null) ? $data[$key] : 0;
         $viewport = is_array($data['viewport'] ?? null) ? $data['viewport'] : [];
-        $doctype = self::text($data, 'doctype');
+        $doctype = $this->text($data, 'doctype');
         $this->append(['type' => 'frame-snapshot', 'snapshot' => [
             'callId' => $callId,
             'phase' => $phase,
             'pageId' => $page->guid(),
             'frameId' => 'frame@'.$frame->id(),
-            'frameUrl' => self::text($data, 'url') ?? '',
+            'frameUrl' => $this->text($data, 'url') ?? '',
             ...($doctype === null ? [] : ['doctype' => $doctype]),
             'viewport' => ['width' => $viewport['width'] ?? 0, 'height' => $viewport['height'] ?? 0],
             'timestamp' => $this->now(),
@@ -775,7 +730,7 @@ final class Tracing
             'collectionTime' => $number('collectionTime'),
             'resourceOverrides' => $overrides,
             'isMainFrame' => $frame === $page->frames()->main(),
-        ]], self::text($data, 'html'));
+        ]], $this->text($data, 'html'));
     }
 
     /**

@@ -218,22 +218,17 @@ it('evaluates each selector engine of the option once in each document and world
         ->and($read())->toBe(['One', 'Two', 'Three', 'Three', ['1', '1']]);
 });
 
-it('names clientCertificates and recordVideo as out of scope', function (): void {
+it('names clientCertificates as out of scope', function (): void {
     $certificates = [['origin' => 'https://example.test', 'cert' => 'Y2VydA==', 'key' => 'a2V5', 'passphrase' => 'secret', 'pfx' => 'cGZ4']];
-    $video = ['dir' => '/videos', 'size' => ['width' => 800, 'height' => 600], 'fps' => 25, 'showActions' => [
-        'duration' => 500, 'position' => 'top-left', 'fontSize' => 12, 'cursor' => 'pointer', 'style' => ['point' => 'red', 'highlight' => 'blue', 'title' => 'bold'],
-    ]];
-    $rows = array_filter(readmeTable('| Behavior | Scope |'), static fn (array $row): bool => str_contains($row[0], '`clientCertificates`') || str_contains($row[0], '`recordVideo`'));
+    $rows = array_filter(readmeTable('| Behavior | Scope |'), static fn (array $row): bool => str_contains($row[0], '`clientCertificates`'));
 
     expect(fn (): mixed => visit(site().'/index.html', ['clientCertificates' => $certificates])->url())
         ->toThrow(NotImplementedException::class, 'The option `clientCertificates` of `visit()` is out of scope for pest-plugin-browser-cdp. Scope: '.NotImplementedException::SCOPE)
-        ->and(fn (): mixed => visit(site().'/index.html', ['recordVideo' => $video])->url())
-        ->toThrow(NotImplementedException::class, 'The option `recordVideo` of `visit()` is out of scope for pest-plugin-browser-cdp. Scope: '.NotImplementedException::SCOPE)
         // As in Playwright, an empty list sends nothing.
         ->and(visit(site().'/index.html', ['clientCertificates' => []])->url())->toBe(site().'/index.html')
         ->and(failure(fn (): mixed => visit(site().'/index.html', ['clientCertificates' => [['origin' => 'https://example.test', 'cert' => 1]]])->url()))->toBe('clientCertificates[0].cert: expected base64-encoded buffer, got number')
         ->and(failure(fn (): mixed => visit(site().'/index.html', ['recordVideo' => ['fps' => 0]])->url()))->toBe('"recordVideo.fps" must be a positive number, got 0')
-        ->and(array_column($rows, 1))->toBe(['out', 'out']);
+        ->and(array_column($rows, 1))->toBe(['out']);
 });
 
 it('opens the page with the cookies, the storage and the credentials of storageState', function (): void {
@@ -283,10 +278,10 @@ it('opens the page with the cookies, the storage and the credentials of storageS
         ['cookies' => [['name' => 'session', 'value' => 'ada']]],
         ['credentials' => [['id' => '', 'rpId' => 'localhost', 'userHandle' => '', 'privateKey' => '', 'publicKey' => '', 'signCount' => -1]]],
     ]);
-    // Chrome checks a credential as the authenticator takes it, so a broken key fails the state.
-    $broken = failure(fn (): mixed => visit(site().'/index.html', ['storageState' => ['credentials' => [
+    // As in Playwright, a broken key fails once the page signs with it.
+    $broken = visit($origin.'/index.html', ['storageState' => ['credentials' => [
         ['id' => 'YQ', 'rpId' => 'localhost', 'userHandle' => 'YQ', 'privateKey' => 'YnJva2Vu', 'publicKey' => 'YnJva2Vu'],
-    ]]])->url());
+    ]]])->script('navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } }).then((credential) => credential.id, (error) => [error.name, error.message])');
 
     // As in Playwright, a file of OPFS without `base64` fails.
     $fileless = failure(fn (): mixed => visit(site().'/index.html', ['storageState' => ['origins' => [['origin' => site(), 'localStorage' => [], 'opfs' => [['path' => 'notes.txt', 'type' => 'file']]]]]])->url());
@@ -335,6 +330,6 @@ it('opens the page with the cookies, the storage and the credentials of storageS
     ])
         ->and($keyless)->toStartWith("Error setting storage state:\nUnable to restore IndexedDB: ")
         ->and($unanswered)->toStartWith("Error setting storage state:\nThe browser did not respond to Target.closeTarget within 1000 ms")
-        ->and($broken)->toStartWith("Error setting storage state:\nWebAuthn.addCredential failed")
+        ->and($broken)->toBe(['NotAllowedError', 'The private key of the credential is not a key in PKCS #8.'])
         ->and($fileless)->toStartWith("Error setting storage state:\nUnable to restore OPFS: ");
 });
