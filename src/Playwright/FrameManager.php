@@ -29,19 +29,27 @@ use SorgeIt\PestPluginBrowserCdp\Exceptions\TimeoutException;
 final class FrameManager
 {
     /**
-     * As `Target.setAutoAttach` of Playwright, for frames and dedicated workers: Chrome holds a new
-     * worker of the page until it may run, also outside the filter.
+     * As `Target.setAutoAttach` of Playwright: Chrome holds a new worker of the page until it may
+     * run, also outside the filter, and the script of a service worker until the page detaches.
      */
-    public const array AUTO_ATTACH = ['autoAttach' => true, 'waitForDebuggerOnStart' => true, 'flatten' => true, 'filter' => [['type' => 'iframe', 'exclude' => false], ['type' => 'worker', 'exclude' => false]]];
+    public const array AUTO_ATTACH = ['autoAttach' => true, 'waitForDebuggerOnStart' => true, 'flatten' => true, 'filter' => [['type' => 'iframe', 'exclude' => false], ['type' => 'worker', 'exclude' => false], ['type' => 'service_worker', 'exclude' => false]]];
+
+    /** The events of this class itself: a dedicated worker with its `session` and its `url`, and its end with the `sessionId`. */
+    public const string WORKER_STARTED = 'worker';
+
+    public const string WORKER_ENDED = 'workerEnded';
 
     /** The same for a dedicated worker, which can start workers of its own. */
     private const array WORKER_ATTACH = ['autoAttach' => true, 'waitForDebuggerOnStart' => true, 'flatten' => true, 'filter' => [['type' => 'worker', 'exclude' => false]]];
 
     /**
-     * The events of a navigation that a wait of `Frame` or of an action reads, and the console and
-     * errors that the trace records, from every session of the tab.
+     * The events of a navigation that a wait of `Frame` or of an action reads, and those that
+     * `PageLog` and `PageEvents` read, from every session of the tab.
      */
-    private const array RELAYED = ['Page.lifecycleEvent', 'Page.frameRequestedNavigation', 'Page.frameStartedNavigating', 'Page.frameNavigated', 'Page.navigatedWithinDocument', 'Page.frameStoppedLoading', 'Network.loadingFailed', 'Runtime.consoleAPICalled', 'Runtime.exceptionThrown'];
+    private const array RELAYED = ['Page.fileChooserOpened', 'Page.lifecycleEvent', 'Page.frameRequestedNavigation', 'Page.frameStartedNavigating', 'Page.frameNavigated', 'Page.navigatedWithinDocument', 'Page.frameStoppedLoading', 'Network.loadingFailed', 'Log.entryAdded', ...self::LOGGED];
+
+    /** The console and the errors, which a dedicated worker has too. */
+    private const array LOGGED = ['Runtime.consoleAPICalled', 'Runtime.exceptionThrown'];
 
     private readonly Frame $main;
 
@@ -75,6 +83,9 @@ final class FrameManager
     /** @var array<string, string> */
     private array $urls = [];
 
+    /** @var array<string, string> the attribute `name` of each frame by its id */
+    private array $names = [];
+
     /**
      * The loader and the URL of the document that each frame waits for until its commit, as
      * `pendingDocument()` of Playwright, by the id of the frame.
@@ -84,14 +95,40 @@ final class FrameManager
     private array $pending = [];
 
     /**
+     * Where the test sent a navigation, and the answer of Chrome, by the loader that it left.
+     *
+     * @var array<string, array{string, array<array-key, mixed>|null}>
+     */
+    private array $redirects = [];
+
+    /**
      * The session and the id of the main world of each frame inside the page.
      *
      * @var array<string, array{string, int}>
      */
     private array $worlds = [];
 
+    /**
+     * The name of the last world where the page runs in each frame, by the id of the frame; Chrome
+     * gives a name to one world only, also in another process.
+     *
+     * @var array<string, string>
+     */
+    private array $documents = [];
+
     /** @var array<string, Frame> */
     private array $frames = [];
+
+    /**
+     * The number of each frame inside the page, from 1 in the order they came, as `seq` of Playwright,
+     * by the id of the frame.
+     *
+     * @var array<string, int>
+     */
+    private array $numbers = [];
+
+    /** The number of the frame that came last. */
+    private int $last = 0;
 
     /** @var array<string, list<Closure(array<array-key, mixed>): void>> */
     private array $listeners = [];
@@ -112,7 +149,7 @@ final class FrameManager
     private array $parentSessions = [];
 
     /**
-     * @param  Closure(Session): list<array{string, array<string, mixed>}>  $setup  sets up the session of a frame of another site, and gives the calls of its network and emulation
+     * @param  Closure(Session): list<array{0: string, 1: array<string, mixed>, 2?: (Closure(array<array-key, mixed>|null): void)|null}>  $setup  sets up the session of a frame of another site, and gives the calls of its network and emulation, each with what takes its answer, if any
      * @param  Closure(Session): list<array{string, array<string, mixed>}>  $workerSetup  the same for a dedicated worker
      */
     public function __construct(private readonly CdpPage $page, private readonly Closure $setup, private readonly Closure $workerSetup)
@@ -152,6 +189,20 @@ final class FrameManager
         }
 
         return $this->frames[$id] ??= new Frame($this->page, $this, $id, $parent, $this->urls[$id] ?? 'about:blank');
+    }
+
+    /** The number of the frame inside the page; 0 for one that the page does not hold. */
+    public function number(string $id): int
+    {
+        return $this->numbers[$id] ?? 0;
+    }
+
+    /** The frame of the number, or null for one that the page does not hold; 0 is the main frame. */
+    public function numbered(int $number): ?Frame
+    {
+        $id = $number === 0 ? $this->mainId : array_search($number, $this->numbers, true);
+
+        return is_string($id) ? $this->frame($id) : null;
     }
 
     /**
@@ -207,6 +258,12 @@ final class FrameManager
         return $this->urls[$id] ?? null;
     }
 
+    /** The attribute `name` of the frame at its last commit, or an empty text. */
+    public function name(string $id): string
+    {
+        return $this->names[$id] ?? '';
+    }
+
     /** The URL that the frame opens with the loader, or null if it waits for no document of it. */
     public function pending(string $id, string $loader): ?string
     {
@@ -215,10 +272,45 @@ final class FrameManager
         return $pending === $loader ? $url : null;
     }
 
+    /** Sends the navigation of the loader to another URL, as `redirectNavigation()`. */
+    public function redirect(string $id, string $loader, string $url, ?string $referer): void
+    {
+        $session = $this->page->getSession();
+        $connection = $session->getConnection();
+        assert($connection instanceof Connection);
+        $this->redirects[$loader] = [$url, null];
+        $connection->sendWithCallback($session, new Message('Page.navigate', ['url' => $url, 'referrerPolicy' => 'unsafeUrl', ...($referer === null ? [] : ['referrer' => $referer]), 'frameId' => $id]), function (?array $answer) use ($loader, $url): void {
+            $this->redirects[$loader] = [$url, $answer ?? []];
+        });
+    }
+
+    /** The URL that the test sent the navigation of the loader to; null for one that it left alone. */
+    public function redirected(string $loader): ?string
+    {
+        return $this->redirects[$loader][0] ?? null;
+    }
+
+    /** @return array<array-key, mixed>|null the answer of Chrome to `redirect()` once it is here, empty for an error */
+    public function redirectAnswer(string $loader): ?array
+    {
+        return $this->redirects[$loader][1] ?? null;
+    }
+
     /** The id of the main world of a frame inside the page, or null while it has none. */
     public function world(string $id): ?int
     {
         return $this->worlds[$id][1] ?? null;
+    }
+
+    /**
+     * The name of the last document of the frame, which no other document of the browser has; null for
+     * the first empty one of the tab.
+     *
+     * @param  string  $id  empty for the main frame
+     */
+    public function document(string $id): ?string
+    {
+        return $this->documents[$id === '' ? $this->mainId : $id] ?? null;
     }
 
     /** Whether the frame runs in a process of its own, with a session of its own. */
@@ -319,6 +411,8 @@ final class FrameManager
 
     /**
      * Calls the listener with the params of each event of the method, from every session of the tab.
+     * `Page.frameAttached` and `Page.frameDetached` come once for each frame, also for one that goes
+     * with the document around it.
      *
      * @param  Closure(array<array-key, mixed>): void  $listener
      */
@@ -339,7 +433,14 @@ final class FrameManager
         $id = $session->getSessionId();
         $target = $session->getTargetId();
         $session->on('method:Page.frameAttached', function (array $params): void {
-            $this->parents[Call::string($params, 'frameId')] = Call::string($params, 'parentFrameId');
+            $frame = Call::string($params, 'frameId');
+            $isNew = ! isset($this->parents[$frame]);
+            $this->parents[$frame] = Call::string($params, 'parentFrameId');
+            $this->numbers[$frame] ??= ++$this->last;
+
+            if ($isNew) {
+                $this->tell('Page.frameAttached', $params);
+            }
         });
         // As Playwright: a frame that moves to a process of its own is swapped, not gone.
         $session->on('method:Page.frameDetached', function (array $params): void {
@@ -371,6 +472,7 @@ final class FrameManager
             // As Playwright: Chrome does not tell the end of each frame of the document before.
             $this->removeChildren($id);
             $this->urls[$id] = Call::string($frame, 'url').(is_string($fragment) ? $fragment : '');
+            $this->names[$id] = is_string($frame['name'] ?? null) ? $frame['name'] : '';
 
             // The error page of an earlier navigation leaves a later one that has started.
             if ($this->pending($id, Call::string($frame, 'loaderId')) !== null) {
@@ -386,6 +488,7 @@ final class FrameManager
 
             if (($data['isDefault'] ?? null) === true && is_string($data['frameId'] ?? null) && is_int($context['id'] ?? null)) {
                 $this->worlds[$data['frameId']] = [$id, $context['id']];
+                $this->documents[$data['frameId']] = Call::string($context, 'uniqueId');
             }
         });
         $session->on('method:Runtime.executionContextDestroyed', function (array $params) use ($id, $target): void {
@@ -399,10 +502,10 @@ final class FrameManager
         });
         // A report of `InitScript` names the frame whose main world called the binding.
         $session->on('method:Runtime.bindingCalled', function (array $params) use ($id): void {
-            $frame = array_search([$id, $params['executionContextId'] ?? null], $this->worlds, true);
+            $frame = $this->frameOfWorld($id, $params['executionContextId'] ?? null);
 
-            foreach (is_string($frame) ? $this->listeners['Runtime.bindingCalled'] ?? [] : [] as $listener) {
-                $listener([...$params, 'frameId' => $frame]);
+            if ($frame !== null) {
+                $this->tell('Runtime.bindingCalled', [...$params, 'frameId' => $frame]);
             }
         });
         $session->on('method:Target.attachedToTarget', function (array $params) use ($session): void {
@@ -412,20 +515,60 @@ final class FrameManager
             $this->detached(Call::string($params, 'sessionId'));
         });
 
-        foreach (self::RELAYED as $method) {
-            $session->on('method:'.$method, function (array $params) use ($method): void {
-                foreach ($this->listeners[$method] ?? [] as $listener) {
-                    $listener($params);
+        $this->relay($session, self::RELAYED);
+    }
+
+    /**
+     * Calls the listeners of `on()` with each event of the methods in the session.
+     *
+     * @param  list<string>  $methods
+     */
+    private function relay(Session $session, array $methods): void
+    {
+        foreach ($methods as $method) {
+            $session->on('method:'.$method, function (array $params) use ($session, $method): void {
+                if ($method === 'Runtime.consoleAPICalled') {
+                    $params['frameId'] = $this->frameOfWorld($session->getSessionId(), $params['executionContextId'] ?? null);
+                    $params['sessionId'] = $session->getSessionId();
                 }
+
+                $this->tell($method, $params);
             });
         }
+    }
+
+    /** @param  array<array-key, mixed>  $params */
+    private function tell(string $method, array $params): void
+    {
+        foreach ($this->listeners[$method] ?? [] as $listener) {
+            $listener($params);
+        }
+    }
+
+    /** The frame whose page runs in the world of the session; null for any other world, such as that of a worker. */
+    private function frameOfWorld(string $session, mixed $context): ?string
+    {
+        $frame = array_search([$session, $context], $this->worlds, true);
+
+        // chrome-php sends `Runtime.enable` before this class reads events, so the world of the first
+        // empty document of the tab is not known.
+        return match (true) {
+            is_string($frame) => $frame,
+            $session === $this->page->getSession()->getSessionId() && ! isset($this->worlds[$this->mainId]) => $this->mainId,
+            default => null,
+        };
     }
 
     /** The frame is gone, and each frame inside it, as `_removeFramesRecursively()` of Playwright. */
     private function remove(string $frame): void
     {
         $this->removeChildren($frame);
-        unset($this->parents[$frame], $this->lifecycles[$frame], $this->urls[$frame], $this->pending[$frame], $this->worlds[$frame], $this->frames[$frame]);
+
+        if (isset($this->parents[$frame])) {
+            $this->tell('Page.frameDetached', ['frameId' => $frame]);
+        }
+
+        unset($this->parents[$frame], $this->lifecycles[$frame], $this->urls[$frame], $this->names[$frame], $this->pending[$frame], $this->worlds[$frame], $this->documents[$frame], $this->frames[$frame], $this->numbers[$frame]);
     }
 
     private function removeChildren(string $frame): void
@@ -447,11 +590,19 @@ final class FrameManager
         assert($connection instanceof Connection);
         $info = is_array($params['targetInfo'] ?? null) ? $params['targetInfo'] : [];
         $target = Call::string($info, 'targetId');
+
+        if (($info['type'] ?? null) === 'service_worker') {
+            // `ServiceWorkers` reads its network before it lets the worker run.
+            $connection->sendWithoutAnswer($parent, new Message('Target.detachFromTarget', ['sessionId' => Call::string($params, 'sessionId')]));
+
+            return;
+        }
+
         $session = $connection->createSession($target, Call::string($params, 'sessionId'));
         $this->parentSessions[$session->getSessionId()] = $parent->getSessionId();
 
         if (($info['type'] ?? null) === 'worker') {
-            $this->worker($connection, $session);
+            $this->worker($connection, $session, Call::string($info, 'url'));
 
             return;
         }
@@ -464,23 +615,27 @@ final class FrameManager
             ['Page.enable', []],
             ['Page.setLifecycleEventsEnabled', ['enabled' => true]],
             ['Runtime.enable', []],
+            ['Log.enable', []],
             ['Target.setAutoAttach', self::AUTO_ATTACH],
             ...($this->setup)($session),
             ['Runtime.runIfWaitingForDebugger', []],
         ];
 
-        foreach ($calls as [$method, $arguments]) {
-            $connection->sendWithoutAnswer($session, new Message($method, $arguments));
+        foreach ($calls as $call) {
+            $message = new Message($call[0], $call[1]);
+            isset($call[2]) ? $connection->sendWithCallback($session, $message, $call[2]) : $connection->sendWithoutAnswer($session, $message);
         }
     }
 
     /**
-     * A dedicated worker that waits after its attach, as `_initializeWorker()`: it gets the network
-     * of the page, runs, and attaches its own workers.
+     * A dedicated worker that waits after its attach, as `_initializeWorker()`: it tells its console
+     * and its errors, gets the network of the page, runs, and attaches its own workers.
      */
-    private function worker(Connection $connection, Session $session): void
+    private function worker(Connection $connection, Session $session, string $url): void
     {
         $this->workers[$session->getSessionId()] = $session;
+        // Before its first call, so no event of the worker comes too early.
+        $this->tell(self::WORKER_STARTED, ['session' => $session, 'url' => $url]);
         $session->on('method:Target.attachedToTarget', function (array $params) use ($session): void {
             $this->attached($session, $params);
         });
@@ -488,7 +643,9 @@ final class FrameManager
             $this->detached(Call::string($params, 'sessionId'));
         });
 
-        foreach ([...($this->workerSetup)($session), ['Runtime.runIfWaitingForDebugger', []], ['Target.setAutoAttach', self::WORKER_ATTACH]] as [$method, $arguments]) {
+        $this->relay($session, self::LOGGED);
+
+        foreach ([['Runtime.enable', []], ...($this->workerSetup)($session), ['Runtime.runIfWaitingForDebugger', []], ['Target.setAutoAttach', self::WORKER_ATTACH]] as [$method, $arguments]) {
             $connection->sendWithoutAnswer($session, new Message($method, $arguments));
         }
     }
@@ -509,6 +666,7 @@ final class FrameManager
         if (isset($this->workers[$sessionId])) {
             $this->workers[$sessionId]->destroy();
             unset($this->workers[$sessionId]);
+            $this->tell(self::WORKER_ENDED, ['sessionId' => $sessionId]);
 
             return;
         }

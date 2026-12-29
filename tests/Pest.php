@@ -6,6 +6,7 @@ use HeadlessChromium\Communication\Connection;
 use HeadlessChromium\Communication\Socket\SocketInterface;
 use HeadlessChromium\Communication\Socket\WaitForDataInterface;
 use Pest\Browser\Api\PendingAwaitablePage;
+use Pest\Browser\Playwright\Client;
 use Pest\Mutate\Support\StreamWrapper;
 use Pest\Plugins\Snapshot as SnapshotPlugin;
 use Pest\TestSuite;
@@ -19,6 +20,8 @@ use SorgeIt\PestPluginBrowserCdp\Cdp\Quietly;
 use SorgeIt\PestPluginBrowserCdp\Cdp\Worker;
 use SorgeIt\PestPluginBrowserCdp\Chromium;
 use SorgeIt\PestPluginBrowserCdp\Filters\UsesBrowserTestCaseMethodFilter;
+use SorgeIt\PestPluginBrowserCdp\Playwright\Context;
+use SorgeIt\PestPluginBrowserCdp\Playwright\Page;
 use SorgeIt\PestPluginBrowserCdp\Playwright\Playwright;
 use SorgeIt\PestPluginBrowserCdp\ServerManager;
 use SorgeIt\PestPluginBrowserCdp\Support\Screenshot;
@@ -1057,6 +1060,58 @@ function forgeMessages(Connection $connection, Closure $forge): Closure
 
         return $messages;
     });
+}
+
+/**
+ * Runs the method on the page or the context as a test written for pest-plugin-browser does: with
+ * the private `$guid` of the object.
+ *
+ * @param  Page|Context|string  $target  a string is the id itself, such as one of a result
+ * @param  array<array-key, mixed>  $params
+ * @return mixed the `result` of the answer
+ */
+function execute(Page|Context|string $target, string $method, array $params = []): mixed
+{
+    $messages = messages($target, $method, $params);
+
+    return $messages[count($messages) - 1]['result'] ?? null;
+}
+
+/**
+ * As `execute()`, but gives each message of the call.
+ *
+ * @param  array<array-key, mixed>  $params
+ * @param  (Closure(array<string, mixed>): void)|null  $on  gets each event when it comes, to answer it
+ * @return list<array<string, mixed>> the events, then the answer
+ */
+function messages(Page|Context|string $target, string $method, array $params = [], ?Closure $on = null): array
+{
+    $guid = is_string($target) ? $target : (fn (): string => $this->guid)->call($target);
+    $messages = [];
+
+    /** @var array<string, mixed> $values */
+    $values = $params;
+
+    foreach (Client::instance()->execute($guid, $method, $values) as $message) {
+        $messages[] = $message;
+
+        if ($on instanceof Closure && isset($message['method'])) {
+            $on($message);
+        }
+    }
+
+    return $messages;
+}
+
+/**
+ * The parameters of each event of the name.
+ *
+ * @param  list<array<array-key, mixed>>  $messages  of `messages()`
+ * @return list<mixed>
+ */
+function told(array $messages, string $event): array
+{
+    return array_column(array_values(array_filter($messages, static fn (array $message): bool => ($message['method'] ?? null) === $event)), 'params');
 }
 
 /**
